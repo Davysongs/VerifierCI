@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from verifierci.errors import ErrorCode, IdentityConflict, ValidationError
+from verifierci.execution.planner import compute_expansion_digest
+from verifierci.execution.planner import job_id as compute_job_id
 from verifierci.models.panel import Adjudication, PatchCase
 from verifierci.models.protocol import AcceptanceCell, Job
 from verifierci.models.result import (
@@ -480,6 +482,25 @@ def build_matrix(
         raise ValidationError(
             f"Cannot finalize acceptance matrix: {len(extra_planned_coords)} job(s) "
             "reference unplanned task/case/verifier/repetition coordinates.",
+            code=ErrorCode.VALIDATION_ERROR.value,
+        )
+
+    # For planner-generated runs with empty-case pins, ensure job set matches manifest.expansion_digest
+    if (
+        not provisional
+        and any(not p.case_ids for p in manifest.task_pins)
+        and jobs
+        and all(
+            j.job_id
+            == compute_job_id(
+                manifest.run_id, j.task_key, j.case_id, j.verifier_key, j.repetition
+            )
+            for j in jobs
+        )
+        and compute_expansion_digest(jobs) != manifest.expansion_digest
+    ):
+        raise ValidationError(
+            "Cannot finalize acceptance matrix: planned jobs do not match manifest expansion_digest.",
             code=ErrorCode.VALIDATION_ERROR.value,
         )
 

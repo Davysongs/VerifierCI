@@ -907,3 +907,52 @@ def test_review_hardening_invariants(tmp_path: Path) -> None:
             assert ".bak" in exc.message
     pub._cleanup_temp()
     assert target_f.read_text(encoding="utf-8") == '{"committed": 3}\n'
+
+    # Rollback preserves original file permissions & stage failure cleans up partial temps
+    target_f.chmod(0o640)
+    try:
+        with _StagedPublish(pub_dir, [("report.json", '{"tmp": 4}\n')]) as p_mode:
+            p_mode.promote()
+            raise InfrastructureError("force mode rollback")
+    except InfrastructureError:
+        pass
+    assert (target_f.stat().st_mode & 0o777) == 0o640
+
+    # Staging failure inside __enter__ leaves zero orphan temp files (even after partial stage)
+    (pub_dir / "blocked_file").mkdir()
+    try:
+        with _StagedPublish(
+            pub_dir, [("first.json", "{}\n"), ("blocked_file", "{}\n")]
+        ):
+            pass
+    except ValidationError:
+        pass
+    assert not [p for p in pub_dir.iterdir() if p.suffix == ".tmp"]
+
+    # Unexpected witness rejected even when trusted_witnesses is empty
+    from verifierci.snapshots.registry import TrustedFixtureRecord
+
+    unpinned_w_rec = TrustedFixtureRecord(
+        manifest_id="no-witnesses",
+        task_key="no-w@1.0.0",
+        panel_key="p@1.0.0",
+        contract_hash="a" * 64,
+        snapshot_digest="b" * 64,
+        trusted_verifiers={"v1@1.0.0": ("c" * 64, "d" * 64)},
+        trusted_case_diffs={"c1": "e" * 64},
+        trusted_witnesses={},
+    )
+    reg2 = SnapshotRegistry({"no-w@1.0.0": unpinned_w_rec})
+    try:
+        reg2.verify_fixture(
+            task_key="no-w@1.0.0",
+            contract_hash="a" * 64,
+            snapshot_digest="b" * 64,
+            panel_key="p@1.0.0",
+            verifier_digests={"v1@1.0.0": ("c" * 64, "d" * 64)},
+            case_diff_digests={"c1": "e" * 64},
+            witness_digests={"rogue.json": "f" * 64},
+        )
+        raise AssertionError("Expected ProtectionError for unexpected witness")
+    except ProtectionError as exc_w:
+        assert exc_w.code == ErrorCode.DIGEST_MISMATCH.value

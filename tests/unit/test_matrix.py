@@ -1472,3 +1472,60 @@ def test_matrix_validation_and_fencing_edge_cases() -> None:
         provisional=True,
     )
     assert prov_derived.complete is False
+
+    # Planner-generated empty-case pin freezes panel cases A & B so omitting case B fails
+    from verifierci.execution.planner import plan_audit
+
+    panel_ab = type(
+        "PanelAB",
+        (),
+        {
+            "panel_key": "ab@1.0",
+            "membership_digest": "m" * 64,
+            "case_ids": ("case-A", "case-B"),
+        },
+    )()
+    empty_pin = TaskPin(
+        task_key="task-ab@1.0",
+        task_version="1.0",
+        contract_hash="c" * 64,
+        repository_snapshot_digest="s" * 64,
+        environment_id="env-1",
+        environment_image_digest=None,
+        verifier_baseline_version="v-1",
+        verifier_candidate_version="v-2",
+        baseline_manifest_hash="b" * 64,
+        candidate_manifest_hash="d" * 64,
+        case_ids=(),
+    )
+    plan_manifest, planned_ab = plan_audit(
+        task_pins=(empty_pin,), panel=panel_ab, repetitions=1
+    )
+    assert plan_manifest.task_pins[0].case_ids == ("case-A", "case-B")
+    only_a_jobs = [
+        Job(
+            job_id=j.job_id,
+            run_id=j.run_id,
+            task_key=j.task_key,
+            case_id=j.case_id,
+            verifier_key=j.verifier_key,
+            repetition=j.repetition,
+            state="DONE",
+            fence=1,
+            attempt_id=f"att-{j.job_id}",
+            lease_token=None,
+            worker_id=None,
+            lease_expires_ms=None,
+            attempts_started=1,
+            selected_attempt_id=f"att-{j.job_id}",
+            terminal_reason=None,
+        )
+        for j in planned_ab
+        if j.case_id == "case-A"
+    ]
+    only_a_atts = [
+        _make_attempt(f"att-{j.job_id}", j.job_id, "accept", "valid")
+        for j in only_a_jobs
+    ]
+    with pytest.raises(ValidationError, match="missing from execution queue"):
+        build_matrix(plan_manifest, only_a_jobs, only_a_atts)

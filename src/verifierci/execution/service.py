@@ -13,7 +13,9 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
+import warnings
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -133,13 +135,17 @@ class _StagedPublish:
         ]
         self._tmp_files: list[tuple[Path, Path]] = []
         self._unused_placeholders: list[Path] = []
-        self._backups: list[tuple[Path, Path | None]] = []
+        self._backups: list[tuple[Path, Path | None, int | None]] = []
         self._promoted = False
         self._committed = False
         self.digests: dict[str, str] = {}
 
     def __enter__(self) -> Self:
-        self.stage()
+        try:
+            self.stage()
+        except BaseException:
+            self._cleanup_temp(raise_on_error=False)
+            raise
         return self
 
     def __exit__(
@@ -150,7 +156,7 @@ class _StagedPublish:
     ) -> None:
         if not self._committed and self._promoted:
             self._rollback()
-        self._cleanup_temp()
+        self._cleanup_temp(raise_on_error=exc_type is None, active_exc=exc)
 
     def stage(self) -> None:
         for filename, _ in self.staged_outputs:
@@ -182,10 +188,11 @@ class _StagedPublish:
             ) from exc
 
     def promote(self) -> dict[str, str]:
-        """Copy live backups without unlinking live files, then atomically replace."""
+        """Copy live backups (preserving original mode) without unlinking live files, then atomically replace."""
         try:
             for _tmp_path, dest in self._tmp_files:
                 if dest.exists():
+                    orig_mode = stat.S_IMODE(dest.stat().st_mode)
                     bak_fd, bak_str = tempfile.mkstemp(
                         dir=self.target_dir, prefix=f".{dest.name}.", suffix=".bak"
                     )
@@ -201,9 +208,9 @@ class _StagedPublish:
                         bf.flush()
                         os.fsync(bf.fileno())
                     self._unused_placeholders.remove(bak_path)
-                    self._backups.append((dest, bak_path))
+                    self._backups.append((dest, bak_path, orig_mode))
                 else:
-                    self._backups.append((dest, None))
+                    self._backups.append((dest, None, None))
 
             self._promoted = True
             for tmp_path, dest in self._tmp_files:
@@ -223,13 +230,13 @@ class _StagedPublish:
         """Mark promotion committed and remove backup files without rolling back."""
         self._committed = True
         cleanup_errors: list[str] = []
-        remaining: list[tuple[Path, Path | None]] = []
-        for dest, saved_bak in self._backups:
+        remaining: list[tuple[Path, Path | None, int | None]] = []
+        for dest, saved_bak, orig_mode in self._backups:
             if saved_bak is not None and saved_bak.exists():
                 try:
                     saved_bak.unlink()
                 except OSError as exc:
-                    remaining.append((dest, saved_bak))
+                    remaining.append((dest, saved_bak, orig_mode))
                     cleanup_errors.append(f"{saved_bak}: {exc}")
         self._backups = remaining
         if cleanup_errors:
@@ -241,13 +248,15 @@ class _StagedPublish:
 
     def _rollback(self) -> None:
         restore_errors: list[str] = []
-        retained_backups: list[tuple[Path, Path | None]] = []
-        for dest, saved_bak in reversed(self._backups):
+        retained_backups: list[tuple[Path, Path | None, int | None]] = []
+        for dest, saved_bak, orig_mode in reversed(self._backups):
             if saved_bak is not None and saved_bak.exists():
                 try:
                     os.replace(saved_bak, dest)
+                    if orig_mode is not None:
+                        os.chmod(dest, orig_mode)
                 except OSError as exc:
-                    retained_backups.append((dest, saved_bak))
+                    retained_backups.append((dest, saved_bak, orig_mode))
                     restore_errors.append(
                         f"failed to restore '{dest}' from retained backup '{saved_bak}': {exc}"
                     )
@@ -266,14 +275,37 @@ class _StagedPublish:
                 code=ErrorCode.INFRASTRUCTURE_ERROR.value,
             )
 
-    def _cleanup_temp(self) -> None:
+    def _cleanup_temp(
+        self,
+        *,
+        raise_on_error: bool = False,
+        active_exc: BaseException | None = None,
+    ) -> None:
+        cleanup_errors: list[str] = []
         for tmp_path, _ in self._tmp_files:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                cleanup_errors.append(f"{tmp_path}: {exc}")
         for ph in self._unused_placeholders:
-            if ph.exists():
-                ph.unlink(missing_ok=True)
-        # Backups remaining here were retained due to restore error; never unlink them.
+            try:
+                if ph.exists():
+                    ph.unlink(missing_ok=True)
+            except OSError as exc:
+                cleanup_errors.append(f"{ph}: {exc}")
+        # Recovery backups in self._backups are intentionally untouched here.
+        if cleanup_errors:
+            msg = "Failed to remove temporary staged file(s): " + "; ".join(
+                cleanup_errors
+            )
+            if raise_on_error:
+                raise InfrastructureError(
+                    msg, code=ErrorCode.INFRASTRUCTURE_ERROR.value
+                )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            if active_exc is not None:
+                active_exc.add_note(msg)
 
 
 def _atomic_publish_group(
@@ -728,13 +760,16 @@ def import_task_command(
         ),
     ]
 
-    # Stage files before entering DB write lock, promote inside transaction, and
-    # commit backups only after SQLite COMMIT completes cleanly.
+    # Serialize concurrent imports per target directory across promotion & rollback
+    target_dir_resolved = target_dir.resolve()
     conn = connect(db_path)
     try:
         migrate(conn, backup=False)
         artifact_store = ArtifactStore(artifact_dir)
-        with _StagedPublish(target_dir, staged_outputs) as pub:
+        with (
+            _directory_publish_lock(target_dir_resolved),
+            _StagedPublish(target_dir, staged_outputs) as pub,
+        ):
             with transaction(conn, immediate=True):
                 _persist_bundle_records(
                     conn, artifact_store, bundle, verifier_payload_bytes=verifier_bytes
@@ -1520,7 +1555,31 @@ def _hash_optional_file(path: Path) -> str:
     return hashlib.sha256(str(path).encode("utf-8")).hexdigest()
 
 
+def read_completed_audit_report(out_dir: Path) -> dict[str, Any]:
+    """Read the authoritative report referenced by COMPLETE.json's generation."""
+    resolved_out = out_dir.resolve()
+    marker_path = resolved_out / "COMPLETE.json"
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    gen_rel = marker["generation"]
+    gen_dir = (resolved_out / gen_rel).resolve()
+    if not gen_dir.is_relative_to(resolved_out):
+        raise ProtectionError(
+            f"COMPLETE.json generation escapes output directory: {gen_rel}",
+            code=ErrorCode.PROTECTION_ERROR.value,
+        )
+    report_path = gen_dir / "report.json"
+    report_bytes = report_path.read_bytes()
+    expected_sha = marker["files"]["report.json"]
+    if hashlib.sha256(report_bytes).hexdigest() != expected_sha:
+        raise ProtectionError(
+            "Authoritative generation report digest does not match COMPLETE.json.",
+            code=ErrorCode.DIGEST_MISMATCH.value,
+        )
+    return dict(json.loads(report_bytes.decode("utf-8")))
+
+
 __all__ = [
     "execute_audit_pipeline",
     "import_task_command",
+    "read_completed_audit_report",
 ]

@@ -308,29 +308,28 @@ class SnapshotRegistry:
                     code=ErrorCode.DIGEST_MISMATCH.value,
                 )
 
-        if record.trusted_witnesses:
-            supplied_witnesses = dict(witness_digests or {})
-            if verify_witnesses and (
-                set(supplied_witnesses.keys()) != set(record.trusted_witnesses.keys())
-            ):
+        supplied_witnesses = dict(witness_digests or {})
+        if verify_witnesses and (
+            set(supplied_witnesses.keys()) != set(record.trusted_witnesses.keys())
+        ):
+            raise ProtectionError(
+                f"Trusted fixture witness set mismatch for '{task_key}': "
+                f"expected {sorted(record.trusted_witnesses)}, got {sorted(supplied_witnesses)}.",
+                code=ErrorCode.DIGEST_MISMATCH.value,
+            )
+        for w_ref, w_dig in supplied_witnesses.items():
+            if w_ref not in record.trusted_witnesses:
                 raise ProtectionError(
-                    f"Trusted fixture witness set mismatch for '{task_key}': "
-                    f"expected {sorted(record.trusted_witnesses)}, got {sorted(supplied_witnesses)}.",
+                    f"Trusted fixture witness '{w_ref}' is not pinned for '{task_key}'.",
                     code=ErrorCode.DIGEST_MISMATCH.value,
                 )
-            for w_ref, w_dig in supplied_witnesses.items():
-                if w_ref not in record.trusted_witnesses:
-                    raise ProtectionError(
-                        f"Trusted fixture witness '{w_ref}' is not pinned for '{task_key}'.",
-                        code=ErrorCode.DIGEST_MISMATCH.value,
-                    )
-                exp_w = record.trusted_witnesses[w_ref]
-                if w_dig != exp_w:
-                    raise ProtectionError(
-                        f"Trusted fixture witness digest mismatch for '{w_ref}': "
-                        f"expected {exp_w}, got {w_dig}.",
-                        code=ErrorCode.DIGEST_MISMATCH.value,
-                    )
+            exp_w = record.trusted_witnesses[w_ref]
+            if w_dig != exp_w:
+                raise ProtectionError(
+                    f"Trusted fixture witness digest mismatch for '{w_ref}': "
+                    f"expected {exp_w}, got {w_dig}.",
+                    code=ErrorCode.DIGEST_MISMATCH.value,
+                )
 
         return [
             (

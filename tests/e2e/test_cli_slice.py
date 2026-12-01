@@ -123,9 +123,16 @@ def _assert_slice_result(
     assert manifest_path.is_file()
     assert complete_path.is_file()
 
+    from verifierci.execution.service import read_completed_audit_report
+
     complete_doc = json.loads(complete_path.read_text(encoding="utf-8"))
     assert complete_doc["run_id"] == run_id
     assert complete_doc["matrix_id"] == matrix["matrix_id"]
+    assert complete_doc["generation"] == f"runs/{run_id}"
+
+    gen_report = read_completed_audit_report(out_dir)
+    assert gen_report["data"]["gate"] is None
+    assert gen_report["data"]["matrix"]["matrix_id"] == matrix["matrix_id"]
 
     disk_report = json.loads(report_path.read_text(encoding="utf-8"))
     assert disk_report["data"]["gate"] is None
