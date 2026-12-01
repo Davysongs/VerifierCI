@@ -6,6 +6,7 @@ Expands a validated immutable audit into a bounded deterministic job set.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import uuid
 from collections.abc import Sequence
@@ -64,6 +65,24 @@ def compute_expansion_digest(
     """Compute deterministic digest of sorted job identities."""
     sorted_ids = sorted(j.job_id if hasattr(j, "job_id") else str(j) for j in jobs)
     return hashlib.sha256(canonical_bytes(sorted_ids)).hexdigest()
+
+
+def _panel_case_ids(panel: PatchPanel) -> tuple[str, ...]:
+    """Extract ordered unique case IDs from a panel-like object."""
+    raw_ids: Sequence[str] = ()
+    if hasattr(panel, "memberships"):
+        raw_ids = tuple(
+            m.case_id
+            for m in getattr(panel, "memberships")  # noqa: B009
+        )
+    elif hasattr(panel, "cases"):
+        raw_ids = tuple(
+            c.case_id
+            for c in getattr(panel, "cases")  # noqa: B009
+        )
+    elif hasattr(panel, "case_ids"):
+        raw_ids = tuple(getattr(panel, "case_ids"))  # noqa: B009
+    return tuple(dict.fromkeys(cid for cid in raw_ids if cid))
 
 
 def expand(
@@ -186,7 +205,14 @@ def build_manifest(
             )
         seen_tasks.add(p.task_key)
 
-    sorted_pins = tuple(sorted(effective_pins, key=lambda p: p.task_key))
+    panel_cases = _panel_case_ids(panel) if panel is not None else ()
+    resolved_pins = tuple(
+        dataclasses.replace(p, case_ids=panel_cases)
+        if (not p.case_ids and panel_cases)
+        else p
+        for p in effective_pins
+    )
+    sorted_pins = tuple(sorted(resolved_pins, key=lambda p: p.task_key))
 
     actual_run_id = run_id or (
         options.resume_run_id
