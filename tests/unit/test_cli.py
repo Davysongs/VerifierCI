@@ -956,3 +956,74 @@ def test_review_hardening_invariants(tmp_path: Path) -> None:
         raise AssertionError("Expected ProtectionError for unexpected witness")
     except ProtectionError as exc_w:
         assert exc_w.code == ErrorCode.DIGEST_MISMATCH.value
+
+    # _StagedPublish cleanup under -Werror preserves active exception and attaches note
+    import tempfile as std_tempfile
+    import warnings
+
+    pub_w_dir = tmp_path / "pub_warn"
+    pub_w_dir.mkdir()
+    orig_unlink2 = Path.unlink
+    orig_mkstemp = std_tempfile.mkstemp
+    mkstemp_calls = 0
+
+    def fail_second_mkstemp(
+        *,
+        suffix: str | None = None,
+        prefix: str | None = None,
+        dir: Path | str | None = None,
+    ) -> tuple[int, str]:
+        nonlocal mkstemp_calls
+        mkstemp_calls += 1
+        if mkstemp_calls == 2:
+            raise OSError("disk full on second temp")
+        return orig_mkstemp(suffix=suffix, prefix=prefix, dir=dir)
+
+    def fail_tmp_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".tmp":
+            raise OSError("unlink blocked")
+        orig_unlink2(self, missing_ok=missing_ok)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with (
+            patch.object(std_tempfile, "mkstemp", side_effect=fail_second_mkstemp),
+            patch.object(Path, "unlink", fail_tmp_unlink),
+        ):
+            try:
+                with _StagedPublish(
+                    pub_w_dir, [("first.json", "{}\n"), ("second.json", "{}\n")]
+                ):
+                    pass
+                raise AssertionError("Expected InfrastructureError")
+            except InfrastructureError as exc_stage:
+                notes = getattr(exc_stage, "__notes__", ())
+                assert any("unlink blocked" in n for n in notes)
+
+    # read_completed_audit_report rejects escaping report.json symlink
+    from verifierci.execution.service import read_completed_audit_report
+
+    outside_file = tmp_path / "outside_secret.json"
+    outside_bytes = b'{"secret": true}\n'
+    outside_file.write_bytes(outside_bytes)
+    comp_dir = tmp_path / "comp_out"
+    gen = comp_dir / "runs" / "r1"
+    gen.mkdir(parents=True)
+    (gen / "report.json").symlink_to(outside_file)
+    import hashlib
+
+    (comp_dir / "COMPLETE.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r1",
+                "generation": "runs/r1",
+                "files": {"report.json": hashlib.sha256(outside_bytes).hexdigest()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        read_completed_audit_report(comp_dir)
+        raise AssertionError("Expected ProtectionError for symlink report escape")
+    except ProtectionError:
+        pass

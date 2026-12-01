@@ -143,8 +143,8 @@ class _StagedPublish:
     def __enter__(self) -> Self:
         try:
             self.stage()
-        except BaseException:
-            self._cleanup_temp(raise_on_error=False)
+        except BaseException as exc:
+            self._cleanup_temp(raise_on_error=False, active_exc=exc)
             raise
         return self
 
@@ -252,9 +252,9 @@ class _StagedPublish:
         for dest, saved_bak, orig_mode in reversed(self._backups):
             if saved_bak is not None and saved_bak.exists():
                 try:
-                    os.replace(saved_bak, dest)
                     if orig_mode is not None:
-                        os.chmod(dest, orig_mode)
+                        os.chmod(saved_bak, orig_mode)
+                    os.replace(saved_bak, dest)
                 except OSError as exc:
                     retained_backups.append((dest, saved_bak, orig_mode))
                     restore_errors.append(
@@ -303,9 +303,12 @@ class _StagedPublish:
                 raise InfrastructureError(
                     msg, code=ErrorCode.INFRASTRUCTURE_ERROR.value
                 )
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
             if active_exc is not None:
                 active_exc.add_note(msg)
+            try:
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            except Warning:
+                pass
 
 
 def _atomic_publish_group(
@@ -1568,7 +1571,18 @@ def read_completed_audit_report(out_dir: Path) -> dict[str, Any]:
             code=ErrorCode.PROTECTION_ERROR.value,
         )
     report_path = gen_dir / "report.json"
-    report_bytes = report_path.read_bytes()
+    if report_path.is_symlink() or os.path.islink(report_path):
+        raise ProtectionError(
+            f"COMPLETE.json report symlink escapes output boundary: {report_path}",
+            code=ErrorCode.PROTECTION_ERROR.value,
+        )
+    resolved_report = report_path.resolve()
+    if not resolved_report.is_relative_to(resolved_out):
+        raise ProtectionError(
+            f"COMPLETE.json report path escapes output directory: {resolved_report}",
+            code=ErrorCode.PROTECTION_ERROR.value,
+        )
+    report_bytes = resolved_report.read_bytes()
     expected_sha = marker["files"]["report.json"]
     if hashlib.sha256(report_bytes).hexdigest() != expected_sha:
         raise ProtectionError(

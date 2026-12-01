@@ -485,11 +485,11 @@ def build_matrix(
             code=ErrorCode.VALIDATION_ERROR.value,
         )
 
-    # For planner-generated runs with empty-case pins, ensure job set matches manifest.expansion_digest
-    if (
-        not provisional
-        and any(not p.case_ids for p in manifest.task_pins)
-        and jobs
+    # For planner-generated runs with empty-case pins, detect missing planned jobs via expansion_digest
+    expansion_mismatch = (
+        any(not p.case_ids for p in manifest.task_pins)
+        and bool(jobs)
+        and bool(manifest.expansion_digest)
         and all(
             j.job_id
             == compute_job_id(
@@ -498,7 +498,8 @@ def build_matrix(
             for j in jobs
         )
         and compute_expansion_digest(jobs) != manifest.expansion_digest
-    ):
+    )
+    if not provisional and expansion_mismatch:
         raise ValidationError(
             "Cannot finalize acceptance matrix: planned jobs do not match manifest expansion_digest.",
             code=ErrorCode.VALIDATION_ERROR.value,
@@ -508,6 +509,7 @@ def build_matrix(
         len(jobs) > 0
         and not non_terminal_jobs
         and not missing_planned_coords
+        and not expansion_mismatch
         and all("pending" not in c.repetition_outcomes for c in cells)
         and all(len(c.repetition_outcomes) == manifest.max_repetitions for c in cells)
         and all("INCOMPLETE_REPETITIONS" not in c.diagnostic_codes for c in cells)

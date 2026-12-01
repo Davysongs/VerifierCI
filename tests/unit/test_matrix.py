@@ -1529,3 +1529,34 @@ def test_matrix_validation_and_fencing_edge_cases() -> None:
     ]
     with pytest.raises(ValidationError, match="missing from execution queue"):
         build_matrix(plan_manifest, only_a_jobs, only_a_atts)
+
+    # Empty-case pin with planner expansion_digest rejecting omitted case-B under provisional=True returns complete=False
+    empty_pin_manifest = AuditManifest(
+        manifest_hash=plan_manifest.manifest_hash,
+        run_id=plan_manifest.run_id,
+        benchmark_version=plan_manifest.benchmark_version,
+        task_pins=(empty_pin,),
+        panel_key=plan_manifest.panel_key,
+        adjudication_version=plan_manifest.adjudication_version,
+        evaluation_harness_version=plan_manifest.evaluation_harness_version,
+        config_hash=plan_manifest.config_hash,
+        policy_hash=plan_manifest.policy_hash,
+        analysis_plan_hash=plan_manifest.analysis_plan_hash,
+        timestamp=plan_manifest.timestamp,
+        host_fingerprint=plan_manifest.host_fingerprint,
+        seed=plan_manifest.seed,
+        agent_version=plan_manifest.agent_version,
+        model_identifier=plan_manifest.model_identifier,
+        max_repetitions=plan_manifest.max_repetitions,
+        max_attempts_per_job=plan_manifest.max_attempts_per_job,
+        timeout_seconds=plan_manifest.timeout_seconds,
+        resource_policy=plan_manifest.resource_policy,
+        expansion_digest=plan_manifest.expansion_digest,
+        parent_run_id=plan_manifest.parent_run_id,
+    )
+    with pytest.raises(ValidationError, match="expansion_digest"):
+        build_matrix(empty_pin_manifest, only_a_jobs, only_a_atts)
+    prov_empty = build_matrix(
+        empty_pin_manifest, only_a_jobs, only_a_atts, provisional=True
+    )
+    assert prov_empty.complete is False
