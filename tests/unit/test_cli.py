@@ -855,3 +855,55 @@ def test_review_hardening_invariants(tmp_path: Path) -> None:
         load_and_validate_panel(p1).cases[0].provenance_digest
         == load_and_validate_panel(p2).cases[0].provenance_digest
     )
+
+    # Dry-run witness verification succeeds without local witness artifacts while validating present ones
+    diag_dry = reg.verify_fixture(
+        task_key=rec.task_key,
+        contract_hash=rec.contract_hash,
+        snapshot_digest=rec.snapshot_digest,
+        panel_key=rec.panel_key,
+        verifier_digests={k: v for k, v in rec.trusted_verifiers.items()},
+        case_diff_digests=dict(rec.trusted_case_diffs),
+        witness_digests={},
+        verify_witnesses=False,
+    )
+    assert diag_dry
+
+    # _StagedPublish retains backups on restore failure & keeps committed files if backup unlink fails
+    from verifierci.execution.service import _StagedPublish
+
+    pub_dir = tmp_path / "pub_test"
+    pub_dir.mkdir()
+    target_f = pub_dir / "report.json"
+    target_f.write_text('{"old": 1}\n', encoding="utf-8")
+
+    # Failure before commit_backups rolls back target_f
+    try:
+        with _StagedPublish(pub_dir, [("report.json", '{"new": 2}\n')]) as pub:
+            pub.promote()
+            assert target_f.read_text(encoding="utf-8") == '{"new": 2}\n'
+            raise InfrastructureError("simulated commit failure")
+    except InfrastructureError:
+        pass
+    assert target_f.read_text(encoding="utf-8") == '{"old": 1}\n'
+    assert not [p for p in pub_dir.iterdir() if p.suffix in (".tmp", ".bak")]
+
+    # Failure deleting backup after commit_backups preserves new file and reports remaining backup
+    pub = _StagedPublish(pub_dir, [("report.json", '{"committed": 3}\n')])
+    pub.stage()
+    pub.promote()
+    orig_unlink = Path.unlink
+
+    def fail_bak_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".bak":
+            raise OSError("cannot unlink bak")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", fail_bak_unlink):
+        try:
+            pub.commit_backups()
+            raise AssertionError("Expected InfrastructureError on backup cleanup fail")
+        except InfrastructureError as exc:
+            assert ".bak" in exc.message
+    pub._cleanup_temp()
+    assert target_f.read_text(encoding="utf-8") == '{"committed": 3}\n'

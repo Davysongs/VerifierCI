@@ -238,6 +238,7 @@ class SnapshotRegistry:
         verifier_digests: dict[str, tuple[str, str]],
         case_diff_digests: dict[str, str],
         witness_digests: Mapping[str, str] | None = None,
+        verify_witnesses: bool = True,
     ) -> list[str]:
         """Verify digests if task_key is registered; return diagnostic messages.
 
@@ -309,13 +310,20 @@ class SnapshotRegistry:
 
         if record.trusted_witnesses:
             supplied_witnesses = dict(witness_digests or {})
-            if set(supplied_witnesses.keys()) != set(record.trusted_witnesses.keys()):
+            if verify_witnesses and (
+                set(supplied_witnesses.keys()) != set(record.trusted_witnesses.keys())
+            ):
                 raise ProtectionError(
                     f"Trusted fixture witness set mismatch for '{task_key}': "
                     f"expected {sorted(record.trusted_witnesses)}, got {sorted(supplied_witnesses)}.",
                     code=ErrorCode.DIGEST_MISMATCH.value,
                 )
             for w_ref, w_dig in supplied_witnesses.items():
+                if w_ref not in record.trusted_witnesses:
+                    raise ProtectionError(
+                        f"Trusted fixture witness '{w_ref}' is not pinned for '{task_key}'.",
+                        code=ErrorCode.DIGEST_MISMATCH.value,
+                    )
                 exp_w = record.trusted_witnesses[w_ref]
                 if w_dig != exp_w:
                     raise ProtectionError(

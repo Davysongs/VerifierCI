@@ -382,6 +382,14 @@ def build_matrix(
                         coord = (pin.task_key, c_id, v_key, rep)
                         planned_job_coords.add(coord)
                         task_coords.add(coord)
+        else:
+            # Derived case_ids still require all declared pin verifiers and repetitions
+            derived_cases = {j.case_id for j in jobs if j.task_key == pin.task_key}
+            for c_id in derived_cases:
+                for v_key in verifiers:
+                    cell_keys.add((pin.task_key, c_id, v_key))
+                    for rep in range(manifest.max_repetitions):
+                        planned_job_coords.add((pin.task_key, c_id, v_key, rep))
 
     for j in jobs:
         cell_keys.add((j.task_key, j.case_id, j.verifier_key))

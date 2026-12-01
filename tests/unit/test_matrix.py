@@ -1403,3 +1403,72 @@ def test_matrix_validation_and_fencing_edge_cases() -> None:
     )
     assert mixed_matrix.complete is True
     assert len(mixed_matrix.cells) == 2
+
+    # Derived-case pin declaring both baseline and candidate must not mark complete with baseline-only jobs
+    paired_derived_manifest = AuditManifest(
+        manifest_hash=manifest.manifest_hash,
+        run_id=manifest.run_id,
+        benchmark_version=manifest.benchmark_version,
+        task_pins=(
+            TaskPin(
+                task_key="task-derived-paired",
+                task_version="1.0.0",
+                contract_hash="c" * 64,
+                repository_snapshot_digest="s" * 64,
+                environment_id="env-2",
+                environment_image_digest=None,
+                verifier_baseline_version="v-1",
+                verifier_candidate_version="v-2",
+                baseline_manifest_hash="b" * 64,
+                candidate_manifest_hash="d" * 64,
+                case_ids=(),
+            ),
+        ),
+        panel_key=manifest.panel_key,
+        adjudication_version=manifest.adjudication_version,
+        evaluation_harness_version=manifest.evaluation_harness_version,
+        config_hash=manifest.config_hash,
+        policy_hash=manifest.policy_hash,
+        analysis_plan_hash=None,
+        timestamp=manifest.timestamp,
+        host_fingerprint=manifest.host_fingerprint,
+        seed=manifest.seed,
+        agent_version=None,
+        model_identifier=None,
+        max_repetitions=1,
+        max_attempts_per_job=1,
+        timeout_seconds=manifest.timeout_seconds,
+        resource_policy=manifest.resource_policy,
+        expansion_digest=manifest.expansion_digest,
+        parent_run_id=None,
+    )
+    baseline_only_job = Job(
+        job_id="jb1",
+        run_id="run-1",
+        task_key="task-derived-paired",
+        case_id="case-from-jobs",
+        verifier_key="v-1",
+        repetition=0,
+        state="DONE",
+        fence=1,
+        attempt_id="ab1",
+        lease_token=None,
+        worker_id=None,
+        lease_expires_ms=None,
+        attempts_started=1,
+        selected_attempt_id="ab1",
+        terminal_reason=None,
+    )
+    with pytest.raises(ValidationError, match="missing from execution queue"):
+        build_matrix(
+            paired_derived_manifest,
+            [baseline_only_job],
+            [_make_attempt("ab1", "jb1", "accept", "valid")],
+        )
+    prov_derived = build_matrix(
+        paired_derived_manifest,
+        [baseline_only_job],
+        [_make_attempt("ab1", "jb1", "accept", "valid")],
+        provisional=True,
+    )
+    assert prov_derived.complete is False

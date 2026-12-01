@@ -7,15 +7,23 @@ matrix reduction, and report writing cleanly separated from the Click CLI layer
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from verifierci.adapters.local import (
     LocalAdapter,
@@ -65,96 +73,217 @@ def _validate_target_file(destination: Path) -> None:
         )
 
 
+def _ensure_safe_subdir(root_resolved: Path, rel_parts: tuple[str, ...]) -> Path:
+    """Validate each directory component is free of symlinks and resolves inside root_resolved."""
+    cur = root_resolved
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink() or os.path.islink(cur):
+            raise ProtectionError(
+                f"Symlink rejected in output directory layout: {cur}",
+                code=ErrorCode.PROTECTION_ERROR.value,
+            )
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ProtectionError(
+            f"Resolved output path '{resolved}' escapes '{root_resolved}'.",
+            code=ErrorCode.PROTECTION_ERROR.value,
+        )
+    return resolved
+
+
+@contextlib.contextmanager
+def _directory_publish_lock(out_dir_resolved: Path) -> Iterator[None]:
+    """Serialize concurrent output publication per resolved output directory."""
+    if fcntl is None:
+        yield
+        return
+    out_dir_resolved.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir_resolved / ".publish.lock"
+    if lock_path.is_symlink() or os.path.islink(lock_path):
+        raise ProtectionError(
+            f"Refusing to lock symlink path: {lock_path}",
+            code=ErrorCode.PROTECTION_ERROR.value,
+        )
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+class _StagedPublish:
+    """Two-phase atomic file group publisher with live-readability preservation.
+
+    Copies existing targets to backups *before* replacing so live paths never
+    disappear prematurely, preserves backups across post-promote steps (e.g. DB
+    COMMIT or COMPLETE.json switch), and restores previous targets cleanly on any
+    failure prior to commit_backups(). If backup restoration itself fails, the
+    un-restorable backup file is retained and its path is reported.
+    """
+
+    def __init__(self, target_dir: Path, staged_outputs: list[tuple[str, str]]) -> None:
+        self.target_dir = target_dir
+        self.staged_outputs: list[tuple[str, bytes]] = [
+            (name, content.encode("utf-8")) for name, content in staged_outputs
+        ]
+        self._tmp_files: list[tuple[Path, Path]] = []
+        self._unused_placeholders: list[Path] = []
+        self._backups: list[tuple[Path, Path | None]] = []
+        self._promoted = False
+        self._committed = False
+        self.digests: dict[str, str] = {}
+
+    def __enter__(self) -> Self:
+        self.stage()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if not self._committed and self._promoted:
+            self._rollback()
+        self._cleanup_temp()
+
+    def stage(self) -> None:
+        for filename, _ in self.staged_outputs:
+            _validate_target_file(self.target_dir / filename)
+        try:
+            self.target_dir.mkdir(parents=True, exist_ok=True)
+            for filename, raw_bytes in self.staged_outputs:
+                dest = self.target_dir / filename
+                _validate_target_file(dest)
+                fd, tmp_str = tempfile.mkstemp(
+                    dir=self.target_dir, prefix=f".{filename}.", suffix=".tmp"
+                )
+                tmp_path = Path(tmp_str)
+                self._tmp_files.append((tmp_path, dest))
+                try:
+                    f = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with f:
+                    f.write(raw_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                self.digests[filename] = hashlib.sha256(raw_bytes).hexdigest()
+        except OSError as exc:
+            raise InfrastructureError(
+                f"Failed to stage outputs in {self.target_dir}: {exc}",
+                code=ErrorCode.INFRASTRUCTURE_ERROR.value,
+            ) from exc
+
+    def promote(self) -> dict[str, str]:
+        """Copy live backups without unlinking live files, then atomically replace."""
+        try:
+            for _tmp_path, dest in self._tmp_files:
+                if dest.exists():
+                    bak_fd, bak_str = tempfile.mkstemp(
+                        dir=self.target_dir, prefix=f".{dest.name}.", suffix=".bak"
+                    )
+                    bak_path = Path(bak_str)
+                    self._unused_placeholders.append(bak_path)
+                    try:
+                        bf = os.fdopen(bak_fd, "wb")
+                    except Exception:
+                        os.close(bak_fd)
+                        raise
+                    with bf:
+                        bf.write(dest.read_bytes())
+                        bf.flush()
+                        os.fsync(bf.fileno())
+                    self._unused_placeholders.remove(bak_path)
+                    self._backups.append((dest, bak_path))
+                else:
+                    self._backups.append((dest, None))
+
+            self._promoted = True
+            for tmp_path, dest in self._tmp_files:
+                os.replace(tmp_path, dest)
+            return dict(self.digests)
+        except VerifierCIError:
+            self._rollback()
+            raise
+        except OSError as exc:
+            self._rollback()
+            raise InfrastructureError(
+                f"Failed to promote outputs in {self.target_dir}: {exc}",
+                code=ErrorCode.INFRASTRUCTURE_ERROR.value,
+            ) from exc
+
+    def commit_backups(self) -> None:
+        """Mark promotion committed and remove backup files without rolling back."""
+        self._committed = True
+        cleanup_errors: list[str] = []
+        remaining: list[tuple[Path, Path | None]] = []
+        for dest, saved_bak in self._backups:
+            if saved_bak is not None and saved_bak.exists():
+                try:
+                    saved_bak.unlink()
+                except OSError as exc:
+                    remaining.append((dest, saved_bak))
+                    cleanup_errors.append(f"{saved_bak}: {exc}")
+        self._backups = remaining
+        if cleanup_errors:
+            raise InfrastructureError(
+                "Published outputs committed, but failed to remove backup file(s): "
+                + "; ".join(cleanup_errors),
+                code=ErrorCode.INFRASTRUCTURE_ERROR.value,
+            )
+
+    def _rollback(self) -> None:
+        restore_errors: list[str] = []
+        retained_backups: list[tuple[Path, Path | None]] = []
+        for dest, saved_bak in reversed(self._backups):
+            if saved_bak is not None and saved_bak.exists():
+                try:
+                    os.replace(saved_bak, dest)
+                except OSError as exc:
+                    retained_backups.append((dest, saved_bak))
+                    restore_errors.append(
+                        f"failed to restore '{dest}' from retained backup '{saved_bak}': {exc}"
+                    )
+            else:
+                try:
+                    if dest.exists():
+                        dest.unlink(missing_ok=True)
+                except OSError as exc:
+                    restore_errors.append(f"failed to remove '{dest}': {exc}")
+        self._backups = list(reversed(retained_backups))
+        self._promoted = False
+        if restore_errors:
+            raise InfrastructureError(
+                "Output rollback incomplete; backup files retained for recovery: "
+                + "; ".join(restore_errors),
+                code=ErrorCode.INFRASTRUCTURE_ERROR.value,
+            )
+
+    def _cleanup_temp(self) -> None:
+        for tmp_path, _ in self._tmp_files:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        for ph in self._unused_placeholders:
+            if ph.exists():
+                ph.unlink(missing_ok=True)
+        # Backups remaining here were retained due to restore error; never unlink them.
+
+
 def _atomic_publish_group(
     target_dir: Path, staged_outputs: list[tuple[str, str]]
 ) -> dict[str, str]:
-    """Validate, stage, and atomically swap a group of files in target_dir.
-
-    Backs up overwritten targets before replacing so partial failure restores
-    the previous on-disk state. Cleans all temp/backup files in finally.
-    """
-    for filename, _ in staged_outputs:
-        _validate_target_file(target_dir / filename)
-
-    tmp_files: list[tuple[Path, Path]] = []
-    backups: list[tuple[Path, Path | None]] = []
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for filename, content in staged_outputs:
-            dest = target_dir / filename
-            _validate_target_file(dest)
-            fd, tmp_str = tempfile.mkstemp(
-                dir=target_dir, prefix=f".{filename}.", suffix=".tmp"
-            )
-            tmp_path = Path(tmp_str)
-            tmp_files.append((tmp_path, dest))
-            try:
-                f = os.fdopen(fd, "w", encoding="utf-8")
-            except Exception:
-                os.close(fd)
-                raise
-            with f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-
-        # Move existing targets aside into temporary backups before publishing
-        for _tmp_path, dest in tmp_files:
-            if dest.exists():
-                bak_fd, bak_str = tempfile.mkstemp(
-                    dir=target_dir, prefix=f".{dest.name}.", suffix=".bak"
-                )
-                os.close(bak_fd)
-                bak_path = Path(bak_str)
-                os.replace(dest, bak_path)
-                backups.append((dest, bak_path))
-            else:
-                backups.append((dest, None))
-
-        # Promote staged temp files into final destinations
-        for tmp_path, dest in tmp_files:
-            os.replace(tmp_path, dest)
-
-        digests = {
-            filename: hashlib.sha256(content.encode("utf-8")).hexdigest()
-            for filename, content in staged_outputs
-        }
-        # Publication succeeded; remove backups
-        for _dest, saved_bak in backups:
-            if saved_bak is not None and saved_bak.exists():
-                saved_bak.unlink(missing_ok=True)
-        backups.clear()
+    """Validate, stage, and atomically swap a group of files in target_dir."""
+    with _StagedPublish(target_dir, staged_outputs) as pub:
+        digests = pub.promote()
+        pub.commit_backups()
         return digests
-    except VerifierCIError:
-        for dest, saved_bak in reversed(backups):
-            try:
-                if saved_bak is not None and saved_bak.exists():
-                    os.replace(saved_bak, dest)
-                elif dest.exists():
-                    dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-    except OSError as exc:
-        for dest, saved_bak in reversed(backups):
-            try:
-                if saved_bak is not None and saved_bak.exists():
-                    os.replace(saved_bak, dest)
-                elif dest.exists():
-                    dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise InfrastructureError(
-            f"Failed to publish outputs in {target_dir}: {exc}",
-            code=ErrorCode.INFRASTRUCTURE_ERROR.value,
-        ) from exc
-    finally:
-        for tmp_path, _ in tmp_files:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-        for _dest, saved_bak in backups:
-            if saved_bak is not None and saved_bak.exists():
-                saved_bak.unlink(missing_ok=True)
 
 
 def _atomic_write_text(destination: Path, text: str) -> None:
@@ -599,17 +728,19 @@ def import_task_command(
         ),
     ]
 
-    # Persist to SQLite and atomically publish outputs inside the same transaction
-    # so any staging or replacement failure rolls back the DB commit too.
+    # Stage files before entering DB write lock, promote inside transaction, and
+    # commit backups only after SQLite COMMIT completes cleanly.
     conn = connect(db_path)
     try:
         migrate(conn, backup=False)
         artifact_store = ArtifactStore(artifact_dir)
-        with transaction(conn, immediate=True):
-            _persist_bundle_records(
-                conn, artifact_store, bundle, verifier_payload_bytes=verifier_bytes
-            )
-            _atomic_publish_group(target_dir, staged_outputs)
+        with _StagedPublish(target_dir, staged_outputs) as pub:
+            with transaction(conn, immediate=True):
+                _persist_bundle_records(
+                    conn, artifact_store, bundle, verifier_payload_bytes=verifier_bytes
+                )
+                pub.promote()
+            pub.commit_backups()
     finally:
         conn.close()
 
@@ -838,6 +969,7 @@ def execute_audit_pipeline(
         },
         case_diff_digests={c.case_id: c.diff_digest for c in panel_res.cases},
         witness_digests=panel_res.witness_digests,
+        verify_witnesses=not options.dry_run,
     )
 
     registered_fixture = registry.get(primary_bundle.task.task_key)
@@ -1314,13 +1446,24 @@ def execute_audit_pipeline(
             artifacts=artifacts,
         )
 
-        # Render into a staging workspace (cleaned in finally), materialize an
-        # immutable run-specific generation under runs/<run_id>/, promote
-        # top-level outputs atomically with rollback protection, and atomically
-        # switch COMPLETE.json last to reference that generation.
-        stage_dir = out_dir / ".staging" / manifest.run_id
+        # Render into a verified staging workspace inside resolved out_dir
+        # (cleaned in finally), materialize an immutable run-specific generation
+        # under runs/<run_id>/, serialize per-output-dir promotion of root
+        # files alongside COMPLETE.json switch, and retain backups until switch succeeds.
+        if out_dir.is_symlink() or os.path.islink(out_dir):
+            raise ProtectionError(
+                f"Refusing to publish outputs through symlink directory: {out_dir}",
+                code=ErrorCode.PROTECTION_ERROR.value,
+            )
+        if out_dir.exists() and not out_dir.is_dir():
+            raise ValidationError(
+                f"Output destination exists and is not a directory: {out_dir}",
+                code=ErrorCode.VALIDATION_ERROR.value,
+            )
+        resolved_out = out_dir.resolve()
+        stage_dir = _ensure_safe_subdir(resolved_out, (".staging", manifest.run_id))
         gen_rel = f"runs/{manifest.run_id}"
-        gen_dir = out_dir / "runs" / manifest.run_id
+        gen_dir = _ensure_safe_subdir(resolved_out, ("runs", manifest.run_id))
         try:
             stage_dir.mkdir(parents=True, exist_ok=True)
             staged_report = stage_dir / "report.json"
@@ -1345,23 +1488,26 @@ def execute_audit_pipeline(
                 ("summary.txt", summary_text),
                 ("manifest.json", manifest_text),
             ]
-            file_digests = _atomic_publish_group(gen_dir, run_files)
-            _atomic_publish_group(out_dir, run_files)
-
-            boundary = {
-                "schema_version": "1.0.0",
-                "kind": "AuditOutputComplete",
-                "run_id": manifest.run_id,
-                "generation": gen_rel,
-                "matrix_id": matrix.matrix_id,
-                "files": file_digests,
-            }
-            _atomic_write_text(
-                out_dir / "COMPLETE.json",
-                json.dumps(boundary, indent=2, sort_keys=True) + "\n",
-            )
+            with _directory_publish_lock(resolved_out):
+                file_digests = _atomic_publish_group(gen_dir, run_files)
+                with _StagedPublish(resolved_out, run_files) as root_pub:
+                    root_pub.promote()
+                    boundary = {
+                        "schema_version": "1.0.0",
+                        "kind": "AuditOutputComplete",
+                        "run_id": manifest.run_id,
+                        "generation": gen_rel,
+                        "matrix_id": matrix.matrix_id,
+                        "files": file_digests,
+                    }
+                    _atomic_write_text(
+                        resolved_out / "COMPLETE.json",
+                        json.dumps(boundary, indent=2, sort_keys=True) + "\n",
+                    )
+                    root_pub.commit_backups()
         finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            if stage_dir.exists() and stage_dir.resolve().is_relative_to(resolved_out):
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         return result
     finally:
