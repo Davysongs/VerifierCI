@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -335,3 +336,703 @@ def test_duplicate_node_ids_are_invalid_without_collection_constraints() -> None
     assert outcome.error_code == ErrorCode.PARSER_ERROR.value
     assert outcome.report is None
     assert outcome.evidence_digests == ("c" * 64,)
+
+
+def test_vci_report_destination_requires_out_confinement(tmp_path: Path) -> None:
+    from verifierci.evaluators import pytest_report
+
+    out_root = tmp_path / "out"
+    out_root.mkdir()
+    outside_root = tmp_path / "workspace"
+    outside_root.mkdir()
+
+    # Allowed destination inside configured root
+    allowed = pytest_report._validate_vci_report_path(
+        str(out_root / "sub" / "report.json"), allowed_root=out_root
+    )
+    assert allowed == (out_root / "sub" / "report.json").resolve()
+
+    # Reject empty, root directory itself, path outside root, and traversal
+    with pytest.raises(pytest.UsageError, match="cannot be empty"):
+        pytest_report._validate_vci_report_path("   ", allowed_root=out_root)
+
+    with pytest.raises(pytest.UsageError, match="must name a file"):
+        pytest_report._validate_vci_report_path(str(out_root), allowed_root=out_root)
+
+    with pytest.raises(pytest.UsageError, match="must reside under"):
+        pytest_report._validate_vci_report_path(
+            str(outside_root / "report.json"), allowed_root=out_root
+        )
+
+    with pytest.raises(pytest.UsageError, match="path traversal"):
+        pytest_report._validate_vci_report_path(
+            str(out_root / ".." / "workspace" / "report.json"), allowed_root=out_root
+        )
+
+    # Reject default /out confinement when targeting /tmp
+    with pytest.raises(pytest.UsageError, match="/out"):
+        pytest_report._validate_vci_report_path("/tmp/escape.json")
+
+    # Reject symlink target and symlinked parent directory inside out_root
+    sym_target = out_root / "link_report.json"
+    sym_target.symlink_to(outside_root / "target.json")
+    with pytest.raises(pytest.UsageError, match="symlink"):
+        pytest_report._validate_vci_report_path(str(sym_target), allowed_root=out_root)
+
+    sym_dir = out_root / "link_dir"
+    sym_dir.symlink_to(outside_root)
+    with pytest.raises(pytest.UsageError, match="must reside under"):
+        pytest_report._validate_vci_report_path(
+            str(sym_dir / "report.json"), allowed_root=out_root
+        )
+
+    # Symlinked directory pointing inside out_root is still caught by segment symlink check
+    inner_real = out_root / "real_inner"
+    inner_real.mkdir()
+    sym_inner = out_root / "inner_link"
+    sym_inner.symlink_to(inner_real)
+    with pytest.raises(pytest.UsageError, match="symlink"):
+        pytest_report._validate_vci_report_path(
+            str(sym_inner / "report.json"), allowed_root=out_root
+        )
+
+    # Symlinked root directory itself is rejected
+    sym_root = tmp_path / "sym_out_root"
+    sym_root.symlink_to(out_root)
+    with pytest.raises(pytest.UsageError, match="symlink"):
+        pytest_report._validate_vci_report_path(
+            str(sym_root / "report.json"), allowed_root=sym_root
+        )
+
+    existing_dir = out_root / "dir_target"
+    existing_dir.mkdir()
+    with pytest.raises(pytest.UsageError, match="directory"):
+        pytest_report._validate_vci_report_path(
+            str(existing_dir), allowed_root=out_root
+        )
+
+
+def test_combine_phase_results_lifecycle_matrix() -> None:
+    from verifierci.evaluators.pytest_report import combine_phase_results
+
+    # Normal pass across setup/call/teardown
+    res_pass = combine_phase_results(
+        "t::pass",
+        {
+            "setup": {"outcome": "passed", "duration": 0.1},
+            "call": {"outcome": "passed", "duration": 0.2},
+            "teardown": {"outcome": "passed", "duration": 0.05},
+        },
+    )
+    assert res_pass.status == "passed"
+    assert res_pass.duration == pytest.approx(0.35)
+
+    # Call failure -> failed
+    res_fail = combine_phase_results(
+        "t::fail",
+        {
+            "setup": {"outcome": "passed", "duration": 0.1},
+            "call": {"outcome": "failed", "duration": 0.2},
+            "teardown": {"outcome": "passed", "duration": 0.05},
+        },
+        failure_digest="d" * 64,
+    )
+    assert res_fail.status == "failed"
+    assert res_fail.failure_digest == "d" * 64
+
+    # Setup error -> error
+    res_setup_err = combine_phase_results(
+        "t::setup_err",
+        {
+            "setup": {"outcome": "failed", "duration": 0.1},
+            "teardown": {"outcome": "passed", "duration": 0.05},
+        },
+    )
+    assert res_setup_err.status == "error"
+
+    # Teardown error overrides passing call -> error
+    res_teardown_err = combine_phase_results(
+        "t::teardown_err",
+        {
+            "setup": {"outcome": "passed", "duration": 0.1},
+            "call": {"outcome": "passed", "duration": 0.2},
+            "teardown": {"outcome": "failed", "duration": 0.05},
+        },
+    )
+    assert res_teardown_err.status == "error"
+
+    # Setup or runtime skip -> skipped
+    res_skip_setup = combine_phase_results(
+        "t::skip_setup",
+        {
+            "setup": {"outcome": "skipped", "duration": 0.01},
+            "teardown": {"outcome": "passed", "duration": 0.01},
+        },
+    )
+    assert res_skip_setup.status == "skipped"
+
+    res_skip_call = combine_phase_results(
+        "t::skip_call",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "skipped"},
+            "teardown": {"outcome": "passed"},
+        },
+    )
+    assert res_skip_call.status == "skipped"
+
+    # xfail / xpass preserved explicitly
+    res_xfail = combine_phase_results(
+        "t::xfail",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "skipped", "wasxfail": "expected"},
+            "teardown": {"outcome": "passed"},
+        },
+    )
+    assert res_xfail.status == "xfail"
+
+    res_xpass = combine_phase_results(
+        "t::xpass",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "passed", "wasxfail": "unexpected"},
+            "teardown": {"outcome": "passed"},
+        },
+    )
+    assert res_xpass.status == "xpass"
+
+    # Incomplete (setup passed, missing call) -> error
+    res_missing_call = combine_phase_results(
+        "t::missing_call",
+        {"setup": {"outcome": "passed"}, "teardown": {"outcome": "passed"}},
+    )
+    assert res_missing_call.status == "error"
+
+
+def test_real_pytest_plugin_emits_strict_test_report_and_failure_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verifierci.evaluators import pytest_report
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    report_file = out_dir / "report.json"
+
+    test_src = tmp_path / "test_suite.py"
+    test_src.write_text(
+        """\
+import pytest
+
+def test_ok():
+    assert 1 + 1 == 2
+
+def test_assertion_fail():
+    assert 1 == 2, 'bad arithmetic'
+
+@pytest.fixture
+def broken_setup():
+    raise RuntimeError('setup failure')
+
+def test_setup_error(broken_setup):
+    assert True
+
+@pytest.fixture
+def broken_teardown():
+    yield
+    raise RuntimeError('teardown failure')
+
+def test_teardown_error(broken_teardown):
+    assert True
+
+@pytest.mark.skip(reason='skipped test')
+def test_skipped():
+    pass
+
+@pytest.mark.xfail(reason='known bug')
+def test_xfail():
+    assert False
+
+@pytest.mark.xfail(reason='fixed bug')
+def test_xpass():
+    assert True
+
+@pytest.mark.parametrize('n', [1, 2])
+def test_param(n):
+    assert n > 0
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_dir)
+    exit_code = pytest.main(
+        [
+            str(test_src),
+            "-p",
+            "verifierci.evaluators.pytest_report",
+            f"--vci-report={report_file}",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
+    )
+    assert exit_code != 0
+    assert report_file.is_file()
+
+    payload = json.loads(report_file.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "1.0.0"
+    assert payload["completed"] is True
+    assert payload["runner_error"] is None
+
+    expected_nodes = [
+        "test_suite.py::test_ok",
+        "test_suite.py::test_assertion_fail",
+        "test_suite.py::test_setup_error",
+        "test_suite.py::test_teardown_error",
+        "test_suite.py::test_skipped",
+        "test_suite.py::test_xfail",
+        "test_suite.py::test_xpass",
+        "test_suite.py::test_param[1]",
+        "test_suite.py::test_param[2]",
+    ]
+    assert [c.split("/")[-1] for c in payload["collected_ids"]] == expected_nodes
+
+    by_short_id = {r["test_id"].split("/")[-1]: r for r in payload["results"]}
+    assert by_short_id["test_suite.py::test_ok"]["status"] == "passed"
+    assert by_short_id["test_suite.py::test_assertion_fail"]["status"] == "failed"
+    assert by_short_id["test_suite.py::test_setup_error"]["status"] == "error"
+    assert by_short_id["test_suite.py::test_teardown_error"]["status"] == "error"
+    assert by_short_id["test_suite.py::test_skipped"]["status"] == "skipped"
+    assert by_short_id["test_suite.py::test_xfail"]["status"] == "xfail"
+    assert by_short_id["test_suite.py::test_xpass"]["status"] == "xpass"
+    assert by_short_id["test_suite.py::test_param[1]"]["status"] == "passed"
+    assert by_short_id["test_suite.py::test_param[2]"]["status"] == "passed"
+
+    # Failure-text artifacts are hashed and persisted under failures/
+    fail_digest = by_short_id["test_suite.py::test_assertion_fail"]["failure_digest"]
+    assert isinstance(fail_digest, str) and len(fail_digest) == 64
+    failure_file = out_dir / "failures" / f"{fail_digest}.txt"
+    assert failure_file.is_file()
+    assert "bad arithmetic" in failure_file.read_text(encoding="utf-8")
+
+
+def test_real_pytest_plugin_records_collection_error_as_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verifierci.evaluators import pytest_report
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    report_file = out_dir / "report.json"
+
+    bad_test = tmp_path / "test_broken_syntax.py"
+    bad_test.write_text("def broken(:\n    pass\n", encoding="utf-8")
+
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_dir)
+    exit_code = pytest.main(
+        [
+            str(bad_test),
+            "-p",
+            "verifierci.evaluators.pytest_report",
+            f"--vci-report={report_file}",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
+    )
+    assert exit_code != 0
+    payload = json.loads(report_file.read_text(encoding="utf-8"))
+    assert payload["completed"] is False
+    assert payload["runner_error"] is not None
+
+    manifest = _make_manifest(
+        expected_collection=("test_broken_syntax.py::test_ok",),
+        required_pass_ids=("test_broken_syntax.py::test_ok",),
+    )
+    parsed = PytestReportParser().parse(
+        report_file.read_bytes(), manifest, _make_capture(exit_code=exit_code)
+    )
+    assert parsed.outcome == "invalid_evaluation"
+    assert parsed.evaluation_validity == "invalid"
+
+
+def test_strict_test_report_parsing_and_undeclared_states() -> None:
+    parser = PytestReportParser()
+
+    # 1. Strict TestReport happy path
+    manifest = _make_manifest(
+        expected_collection=("tests/a.py::test_1", "tests/a.py::test_2"),
+        required_pass_ids=("tests/a.py::test_1",),
+    )
+    first_result: dict[str, Any] = {
+        "test_id": "tests/a.py::test_1",
+        "status": "passed",
+        "duration": 0.1,
+        "failure_digest": None,
+    }
+    strict_pass: dict[str, Any] = {
+        "schema_version": "1.0.0",
+        "collected_ids": ["tests/a.py::test_1", "tests/a.py::test_2"],
+        "results": [
+            first_result,
+            {
+                "test_id": "tests/a.py::test_2",
+                "status": "passed",
+                "duration": 0.2,
+                "failure_digest": None,
+            },
+        ],
+        "completed": True,
+        "runner_error": None,
+    }
+    outcome = parser.parse(
+        json.dumps(strict_pass).encode("utf-8"), manifest, _make_capture(exit_code=0)
+    )
+    assert outcome.outcome == "accept"
+    assert outcome.evaluation_validity == "valid"
+    assert outcome.error_code is None
+
+    # 2. Undeclared xfail / xpass must NOT produce accept even with exit_code 0
+    for special_status in ("xfail", "xpass"):
+        strict_special = {
+            **strict_pass,
+            "results": [
+                first_result,
+                {
+                    "test_id": "tests/a.py::test_2",
+                    "status": special_status,
+                    "duration": 0.1,
+                    "failure_digest": None,
+                },
+            ],
+        }
+        res = parser.parse(
+            json.dumps(strict_special).encode("utf-8"),
+            manifest,
+            _make_capture(exit_code=0),
+        )
+        assert res.outcome == "invalid_evaluation"
+        assert res.evaluation_validity == "invalid"
+        assert res.error_code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # 3. Setup/teardown error -> invalid_evaluation (not assertion reject)
+    strict_error = {
+        **strict_pass,
+        "results": [
+            first_result,
+            {
+                "test_id": "tests/a.py::test_2",
+                "status": "error",
+                "duration": 0.1,
+                "failure_digest": None,
+            },
+        ],
+    }
+    res_err = parser.parse(
+        json.dumps(strict_error).encode("utf-8"), manifest, _make_capture(exit_code=1)
+    )
+    assert res_err.outcome == "invalid_evaluation"
+    assert res_err.evaluation_validity == "invalid"
+    assert res_err.error_code == ErrorCode.PARSER_ERROR.value
+
+
+def test_parser_rejects_malformed_and_inventory_violations() -> None:
+    parser = PytestReportParser()
+    manifest = _make_manifest(
+        expected_collection=("t1", "t2"),
+        required_pass_ids=("t1", "t2"),
+    )
+
+    # Fake reward JSON without tests or results/collected_ids
+    fake_reward = parser.parse(
+        b'{"result": "pass"}', manifest, _make_capture(exit_code=0)
+    )
+    assert fake_reward.outcome == "invalid_evaluation"
+    assert fake_reward.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Duplicate JSON keys rejected
+    dup_json = parser.parse(
+        b'{"tests": [], "tests": [{"nodeid": "t1", "outcome": "passed"}]}',
+        manifest,
+        _make_capture(exit_code=0),
+    )
+    assert dup_json.outcome == "invalid_evaluation"
+    assert dup_json.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Unknown outcome status is malformed (never silently treated as reject)
+    bad_status = parser.parse(
+        json.dumps(
+            {
+                "tests": [
+                    {"nodeid": "t1", "outcome": "passed"},
+                    {"nodeid": "t2", "outcome": "mystery_status"},
+                ]
+            }
+        ).encode("utf-8"),
+        manifest,
+        _make_capture(exit_code=0),
+    )
+    assert bad_status.outcome == "invalid_evaluation"
+    assert bad_status.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Boolean duration rejected as PARSER_ERROR
+    bool_dur = parser.parse(
+        json.dumps(
+            {
+                "tests": [
+                    {"nodeid": "t1", "outcome": "passed", "duration": True},
+                    {"nodeid": "t2", "outcome": "passed", "duration": 0.1},
+                ]
+            }
+        ).encode("utf-8"),
+        manifest,
+        _make_capture(exit_code=0),
+    )
+    assert bool_dur.outcome == "invalid_evaluation"
+    assert bool_dur.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Empty manifest expected_collection rejected
+    empty_manifest = _make_manifest(expected_collection=(), required_pass_ids=())
+    res_empty_exp = parser.parse(
+        json.dumps({"tests": [{"nodeid": "t1", "outcome": "passed"}]}).encode("utf-8"),
+        empty_manifest,
+        _make_capture(exit_code=0),
+    )
+    assert res_empty_exp.outcome == "invalid_evaluation"
+    assert res_empty_exp.error_code == ErrorCode.EMPTY_COLLECTION.value
+
+    # Missing required_pass_ids from expected_collection / report -> invalid_evaluation
+    missing_req_manifest = _make_manifest(
+        expected_collection=("t1", "t2"),
+        required_pass_ids=("t1", "t2", "t_missing"),
+    )
+    res_missing_req = parser.parse(
+        json.dumps(
+            {
+                "tests": [
+                    {"nodeid": "t1", "outcome": "passed"},
+                    {"nodeid": "t2", "outcome": "passed"},
+                ]
+            }
+        ).encode("utf-8"),
+        missing_req_manifest,
+        _make_capture(exit_code=0),
+    )
+    assert res_missing_req.outcome == "invalid_evaluation"
+    assert res_missing_req.error_code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # Contradictory exit 0 with failed report -> reject (valid) + EXIT_REPORT_MISMATCH
+    res_contradict = parser.parse(
+        json.dumps(
+            {
+                "tests": [
+                    {"nodeid": "t1", "outcome": "passed"},
+                    {"nodeid": "t2", "outcome": "failed"},
+                ]
+            }
+        ).encode("utf-8"),
+        manifest,
+        _make_capture(exit_code=0),
+    )
+    assert res_contradict.outcome == "reject"
+    assert res_contradict.evaluation_validity == "valid"
+    assert res_contradict.error_code == ErrorCode.EXIT_REPORT_MISMATCH.value
+
+    # Pytest-json-report phase dict format
+    res_phases = parser.parse(
+        json.dumps(
+            {
+                "tests": [
+                    {
+                        "nodeid": "t1",
+                        "setup": {"outcome": "passed", "duration": 0.1},
+                        "call": {"outcome": "passed", "duration": 0.2},
+                        "teardown": {"outcome": "passed", "duration": 0.05},
+                    },
+                    {
+                        "nodeid": "t2",
+                        "setup": {"outcome": "passed", "duration": 0.1},
+                        "call": {"outcome": "passed", "duration": 0.2},
+                        "teardown": {"outcome": "failed", "duration": 0.05},
+                    },
+                ]
+            }
+        ).encode("utf-8"),
+        manifest,
+        _make_capture(exit_code=1),
+    )
+    assert res_phases.outcome == "invalid_evaluation"
+    assert res_phases.error_code == ErrorCode.PARSER_ERROR.value
+
+
+def test_failure_artifact_truncation_and_oversized_report_bounding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verifierci.evaluators import pytest_report
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(pytest_report, "MAX_FAILURE_TEXT_BYTES", 64)
+
+    digest = pytest_report._write_failure_artifact(out_dir, "A" * 200)
+    artifact = out_dir / "failures" / f"{digest}.txt"
+    assert artifact.is_file()
+    raw = artifact.read_bytes()
+    assert len(raw) <= 64
+    assert b"[truncated]" in raw
+
+    # Oversized serialized TestReport triggers ARTIFACT_LIMIT bounded JSON report
+    monkeypatch.setattr(pytest_report, "MAX_REPORT_BYTES", 200)
+    report_file = out_dir / "bounded.json"
+    test_src = tmp_path / "test_bounded.py"
+    test_src.write_text(
+        "def test_long_named_case_one():\n    assert True\n"
+        "def test_long_named_case_two():\n    assert True\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_dir)
+    pytest.main(
+        [
+            str(test_src),
+            "-p",
+            "verifierci.evaluators.pytest_report",
+            f"--vci-report={report_file}",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
+    )
+    bounded_payload = json.loads(report_file.read_text(encoding="utf-8"))
+    assert bounded_payload["completed"] is False
+    assert ErrorCode.ARTIFACT_LIMIT.value in (bounded_payload["runner_error"] or "")
+
+
+def test_strict_report_malformed_and_inventory_edge_cases() -> None:
+    from verifierci.evaluators import pytest_report
+
+    parser = PytestReportParser()
+    manifest = _make_manifest(expected_collection=("t1",), required_pass_ids=("t1",))
+
+    # Unsupported schema version
+    bad_ver = {
+        "schema_version": "99.0",
+        "collected_ids": ["t1"],
+        "results": [
+            {
+                "test_id": "t1",
+                "status": "passed",
+                "duration": 0.1,
+                "failure_digest": None,
+            }
+        ],
+        "completed": True,
+        "runner_error": None,
+    }
+    res_ver = parser.parse(json.dumps(bad_ver).encode(), manifest, _make_capture())
+    assert res_ver.outcome == "invalid_evaluation"
+    assert res_ver.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Duplicate collected_ids, duplicate results, and mismatched collected_ids vs results
+    for bad_strict in (
+        {
+            "schema_version": "1.0.0",
+            "collected_ids": ["t1", "t1"],
+            "results": [{"test_id": "t1", "status": "passed"}],
+            "completed": True,
+            "runner_error": None,
+        },
+        {
+            "schema_version": "1.0.0",
+            "collected_ids": ["t1"],
+            "results": [
+                {"test_id": "t1", "status": "passed"},
+                {"test_id": "t1", "status": "passed"},
+            ],
+            "completed": True,
+            "runner_error": None,
+        },
+        {
+            "schema_version": "1.0.0",
+            "collected_ids": ["t1"],
+            "results": [{"test_id": "t1", "status": "passed", "duration": "bad"}],
+            "completed": True,
+            "runner_error": None,
+        },
+        {
+            "schema_version": "1.0.0",
+            "collected_ids": ["t1"],
+            "results": "not-a-list",
+            "completed": True,
+            "runner_error": None,
+        },
+    ):
+        r = parser.parse(json.dumps(bad_strict).encode(), manifest, _make_capture())
+        assert r.outcome == "invalid_evaluation"
+        assert r.error_code == ErrorCode.PARSER_ERROR.value
+
+    # Collected IDs mismatch results IDs -> COLLECTION_MISMATCH
+    mismatch_res = {
+        "schema_version": "1.0.0",
+        "collected_ids": ["t1"],
+        "results": [],
+        "completed": True,
+        "runner_error": None,
+    }
+    r_empty = parser.parse(json.dumps(mismatch_res).encode(), manifest, _make_capture())
+    assert r_empty.outcome == "invalid_evaluation"
+    assert r_empty.error_code == ErrorCode.EMPTY_COLLECTION.value
+
+    manifest_two = _make_manifest(
+        expected_collection=("t1", "t2"), required_pass_ids=("t1",)
+    )
+    mismatch_ids = {
+        "schema_version": "1.0.0",
+        "collected_ids": ["t1", "t2"],
+        "results": [{"test_id": "t1", "status": "passed"}],
+        "completed": True,
+        "runner_error": None,
+    }
+    r_mismatch = parser.parse(
+        json.dumps(mismatch_ids).encode(), manifest_two, _make_capture()
+    )
+    assert r_mismatch.outcome == "invalid_evaluation"
+    assert r_mismatch.error_code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # Duplicate expected_collection in manifest and overlapping required/permitted_skips
+    dup_manifest = _make_manifest(
+        expected_collection=("t1", "t1"), required_pass_ids=("t1",)
+    )
+    ok_strict = {
+        "schema_version": "1.0.0",
+        "collected_ids": ["t1"],
+        "results": [{"test_id": "t1", "status": "passed"}],
+        "completed": True,
+        "runner_error": None,
+    }
+    assert (
+        parser.parse(
+            json.dumps(ok_strict).encode(), dup_manifest, _make_capture()
+        ).error_code
+        == ErrorCode.COLLECTION_MISMATCH.value
+    )
+
+    overlap_manifest = _make_manifest(
+        expected_collection=("t1",),
+        required_pass_ids=("t1",),
+        permitted_skips=("t1",),
+    )
+    assert (
+        parser.parse(
+            json.dumps(ok_strict).encode(), overlap_manifest, _make_capture()
+        ).error_code
+        == ErrorCode.COLLECTION_MISMATCH.value
+    )
+
+    # Inactive hook calls are safe no-ops
+    assert pytest_report._current_state() is None
+    pytest_report.pytest_collection_finish(object())
+    pytest_report.pytest_runtest_logreport(object())
+    pytest_report.pytest_collectreport(object())
+    pytest_report.pytest_internalerror("err", None)
+    pytest_report.pytest_sessionfinish(object(), 0)
+    pytest_report.pytest_unconfigure(object())

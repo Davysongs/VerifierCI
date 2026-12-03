@@ -314,7 +314,7 @@ class TestResult:
 
     test_id: str  # Canonical node ID including parameter identity.
     status: Literal[
-        "passed", "failed", "skipped", "error"
+        "passed", "failed", "skipped", "error", "xfail", "xpass"
     ]  # One result for each declared test.
     duration: float | None  # Observed test seconds.
     failure_digest: str | None  # Captured failure evidence artifact.
