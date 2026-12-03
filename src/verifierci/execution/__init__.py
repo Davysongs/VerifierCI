@@ -11,7 +11,7 @@ from .jobs import (
     request_cancel,
 )
 from .matrix import AcceptanceMatrixBuilder, aggregate_cell, build_matrix
-from .outcomes import parse_capture
+from .outcomes import parse_capture, verify_collection
 from .planner import (
     build_manifest,
     compute_expansion_digest,
@@ -54,4 +54,5 @@ __all__ = [
     "reap_expired",
     "request_cancel",
     "validate_patch",
+    "verify_collection",
 ]

@@ -411,3 +411,179 @@ def test_digest_mismatch_propagates_as_error_not_verdict() -> None:
     assert result.evaluation_validity == "invalid"
     assert result.error_code == ErrorCode.DIGEST_MISMATCH.value
     assert result.report is None
+
+
+def test_verify_collection_direct_protocol_checks() -> None:
+    from verifierci.errors import ValidationError
+    from verifierci.execution.outcomes import verify_collection
+    from verifierci.models.protocol import TestReport, TestResult
+
+    manifest = _make_manifest(
+        expected_collection=("t1", "t2"),
+        required_pass_ids=("t1",),
+        permitted_skips=("t2",),
+    )
+
+    valid_report = TestReport(
+        schema_version="1.0.0",
+        collected_ids=("t1", "t2"),
+        results=(
+            TestResult(
+                test_id="t1", status="passed", duration=0.1, failure_digest=None
+            ),
+            TestResult(
+                test_id="t2", status="skipped", duration=0.0, failure_digest=None
+            ),
+        ),
+        completed=True,
+        runner_error=None,
+    )
+    verify_collection(valid_report, manifest)
+
+    # Empty manifest expected_collection
+    with pytest.raises(ValidationError) as exc_empty_exp:
+        verify_collection(
+            valid_report,
+            _make_manifest(expected_collection=(), required_pass_ids=()),
+        )
+    assert exc_empty_exp.value.code == ErrorCode.EMPTY_COLLECTION.value
+
+    # Runner error and incomplete report
+    with pytest.raises(ValidationError) as exc_runner:
+        verify_collection(
+            TestReport(
+                schema_version="1.0.0",
+                collected_ids=("t1", "t2"),
+                results=valid_report.results,
+                completed=False,
+                runner_error="collection crash",
+            ),
+            manifest,
+        )
+    assert exc_runner.value.code == ErrorCode.PARSER_ERROR.value
+
+    with pytest.raises(ValidationError) as exc_incomplete:
+        verify_collection(
+            TestReport(
+                schema_version="1.0.0",
+                collected_ids=("t1", "t2"),
+                results=valid_report.results,
+                completed=False,
+                runner_error=None,
+            ),
+            manifest,
+        )
+    assert exc_incomplete.value.code == ErrorCode.PARSER_ERROR.value
+
+    # Unknown extra test ID -> COLLECTION_MISMATCH
+    with pytest.raises(ValidationError) as exc_extra:
+        verify_collection(
+            TestReport(
+                schema_version="1.0.0",
+                collected_ids=("t1", "t2", "t3"),
+                results=(
+                    *valid_report.results,
+                    TestResult("t3", "passed", 0.1, None),
+                ),
+                completed=True,
+                runner_error=None,
+            ),
+            manifest,
+        )
+    assert exc_extra.value.code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # Missing required_pass_ids -> COLLECTION_MISMATCH
+    with pytest.raises(ValidationError) as exc_req:
+        verify_collection(
+            valid_report,
+            _make_manifest(
+                expected_collection=("t1", "t2"),
+                required_pass_ids=("t1", "t_missing"),
+            ),
+        )
+    assert exc_req.value.code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # Undeclared xfail / xpass -> COLLECTION_MISMATCH
+    for status in ("xfail", "xpass"):
+        with pytest.raises(ValidationError) as exc_special:
+            verify_collection(
+                TestReport(
+                    schema_version="1.0.0",
+                    collected_ids=("t1", "t2"),
+                    results=(
+                        TestResult("t1", "passed", 0.1, None),
+                        TestResult("t2", status, 0.1, None),  # type: ignore[arg-type]
+                    ),
+                    completed=True,
+                    runner_error=None,
+                ),
+                _make_manifest(
+                    expected_collection=("t1", "t2"), required_pass_ids=("t1",)
+                ),
+            )
+        assert exc_special.value.code == ErrorCode.COLLECTION_MISMATCH.value
+
+
+def test_tier2_path_traversal_and_parser_exception_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from verifierci.evaluators.pytest_report import PytestReportParser
+
+    manifest = _make_manifest()
+
+    # Tier 2 PATH_TRAVERSAL_ERROR beats Tier 3 timeout
+    cap_trav = _make_capture(
+        runtime_error=ErrorCode.PATH_TRAVERSAL_ERROR.value,
+        timed_out=True,
+    )
+    out_trav = parse_capture(cap_trav, manifest)
+    assert out_trav.outcome == "invalid_evaluation"
+    assert out_trav.evaluation_validity == "invalid"
+    assert out_trav.error_code == ErrorCode.PATH_TRAVERSAL_ERROR.value
+
+    # Unexpected internal parser exception becomes error/PARSER_ERROR (SDD 7.5)
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("internal parser crash")
+
+    monkeypatch.setattr(PytestReportParser, "parse", _boom)
+    cap_ok = _make_capture(exit_code=0)
+    out_exc = parse_capture(cap_ok, manifest, b"{}")
+    assert out_exc.outcome == "error"
+    assert out_exc.evaluation_validity == "invalid"
+    assert out_exc.error_code == ErrorCode.PARSER_ERROR.value
+    assert out_exc.evidence_digests == ("out_hash_1", "err_hash_1", "rep_hash_1")
+
+
+def test_execution_outcome_dataclass_and_strict_setup_error() -> None:
+    from verifierci.execution.outcomes import ExecutionOutcome
+
+    ex = ExecutionOutcome(task_id="task-1", exit_code=0, output="ok")
+    assert ex.task_id == "task-1"
+    assert ex.exit_code == 0
+
+    manifest = _make_manifest(
+        expected_collection=("tests/test.py::test_pass",),
+        required_pass_ids=("tests/test.py::test_pass",),
+    )
+    strict_err_report = {
+        "schema_version": "1.0.0",
+        "collected_ids": ["tests/test.py::test_pass"],
+        "results": [
+            {
+                "test_id": "tests/test.py::test_pass",
+                "status": "error",
+                "duration": 0.02,
+                "failure_digest": "f" * 64,
+            }
+        ],
+        "completed": True,
+        "runner_error": None,
+    }
+    cap = _make_capture(exit_code=1)
+    out = parse_capture(cap, manifest, json.dumps(strict_err_report).encode("utf-8"))
+    assert out.outcome == "invalid_evaluation"
+    assert out.evaluation_validity == "invalid"
+    assert out.error_code == ErrorCode.PARSER_ERROR.value
+    assert out.report is not None
+    assert out.report.results[0].status == "error"
+    assert out.report.results[0].failure_digest == "f" * 64
