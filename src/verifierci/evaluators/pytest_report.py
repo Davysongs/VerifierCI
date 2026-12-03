@@ -31,7 +31,8 @@ import hashlib
 import json
 import math
 import os
-import tempfile
+import stat
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,10 @@ _ALLOWED_REPORT_ROOT = Path("/out")
 _VALID_TEST_STATUSES: frozenset[str] = frozenset(
     {"passed", "failed", "skipped", "error", "xfail", "xpass"}
 )
+_OUTCOME_ALIASES: dict[str, str] = {
+    "xfailed": "xfail",
+    "xpassed": "xpass",
+}
 _ReportStatus = Literal["passed", "failed", "skipped", "error", "xfail", "xpass"]
 
 
@@ -76,13 +81,14 @@ class _VciReportState:
     """Per-session collector state bound to one pytest config object."""
 
     report_path: Path
+    allowed_root: Path
     collected_ids: list[str] = field(default_factory=list)
     phase_reports: dict[str, dict[str, _PhaseEntry]] = field(default_factory=dict)
     collect_errors: list[str] = field(default_factory=list)
     runner_errors: list[str] = field(default_factory=list)
 
 
-_ACTIVE_STATES: list[_VciReportState] = []
+_ACTIVE_CONFIGS: list[tuple[object, _VciReportState | None]] = []
 
 
 def _usage_error(message: str) -> Exception:
@@ -110,6 +116,8 @@ def _validate_vci_report_path(raw_path: str, allowed_root: Path | None = None) -
     root = _ALLOWED_REPORT_ROOT if allowed_root is None else allowed_root
     if root.is_symlink():
         raise _usage_error(f"--vci-report root directory cannot be a symlink: {root}")
+    if root.exists() and not root.is_dir():
+        raise _usage_error(f"--vci-report root is not a directory: {root}")
 
     root_resolved = root.resolve()
     candidate = Path(raw_path)
@@ -137,6 +145,8 @@ def _validate_vci_report_path(raw_path: str, allowed_root: Path | None = None) -
             raise _usage_error(
                 f"--vci-report path traverses a symlink under {root}: {cur}"
             )
+        if cur is not candidate and cur.exists() and not cur.is_dir():
+            raise _usage_error(f"--vci-report parent path is not a directory: {cur}")
         cur = cur.parent
 
     if candidate_resolved.exists() and candidate_resolved.is_dir():
@@ -147,29 +157,93 @@ def _validate_vci_report_path(raw_path: str, allowed_root: Path | None = None) -
     return candidate_resolved
 
 
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    """Atomically write bytes via temp file + fsync + os.replace on target parent."""
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+def _open_confined_dir(target_dir: Path, root: Path, *, create: bool = True) -> int:
+    """Open `target_dir` confined under `root` via step-by-step `O_NOFOLLOW` dir_fds."""
+    if root.is_symlink():
+        raise OSError(f"Refusing symlink report root directory: {root}")
+    if create:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root_resolved = root.resolve()
+    try:
+        rel = target_dir.relative_to(root_resolved)
+    except ValueError:
+        try:
+            rel = target_dir.relative_to(root)
+        except ValueError as exc:
+            raise OSError(
+                f"Target directory {target_dir} is outside confined root {root}"
+            ) from exc
+
+    cur_fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in rel.parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+            )
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _atomic_write_in_dir_fd(dir_fd: int, filename: str, payload: bytes) -> None:
+    """Atomically write `filename` inside an already-opened directory fd."""
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing symlink destination: {filename}")
+        if stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing directory destination: {filename}")
+
+    tmp_name = f".{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=dir_fd,
     )
-    tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
-            tmp_path.unlink(missing_ok=True)
+            os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
         raise
 
 
-def _write_failure_artifact(report_dir: Path, failure_text: str) -> str:
+def _atomic_write_bytes(
+    target: Path, payload: bytes, *, allowed_root: Path | None = None
+) -> None:
+    """Atomically write bytes via confined directory fd + fsync + os.replace."""
+    if allowed_root is not None:
+        dir_fd = _open_confined_dir(target.parent, allowed_root, create=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _atomic_write_in_dir_fd(dir_fd, target.name, payload)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_failure_artifact(
+    report_dir: Path, failure_text: str, *, allowed_root: Path | None = None
+) -> str:
     """Bound, hash, and atomically persist failure text under `<report_dir>/failures`."""
     suffix = b"\n...[truncated]"
     encoded = failure_text.encode("utf-8", errors="replace")
@@ -179,15 +253,38 @@ def _write_failure_artifact(report_dir: Path, failure_text: str) -> str:
         encoded = head + suffix
 
     digest = hashlib.sha256(encoded).hexdigest()
-    failures_dir = report_dir / "failures"
-    if failures_dir.is_symlink():
-        raise OSError(f"Refusing symlink failures artifact directory: {failures_dir}")
-    failures_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    artifact_path = failures_dir / f"{digest}.txt"
-    if artifact_path.is_symlink():
-        raise OSError(f"Refusing symlink failure artifact path: {artifact_path}")
-    if not artifact_path.exists():
-        _atomic_write_bytes(artifact_path, encoded)
+    root = _ALLOWED_REPORT_ROOT if allowed_root is None else allowed_root
+    failures_fd = _open_confined_dir(report_dir / "failures", root, create=True)
+    artifact_name = f"{digest}.txt"
+    try:
+        needs_write = True
+        try:
+            existing_fd = os.open(
+                artifact_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=failures_fd
+            )
+        except FileNotFoundError:
+            existing_fd = -1
+
+        if existing_fd >= 0:
+            try:
+                st = os.fstat(existing_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(
+                        f"Existing failure artifact is not a regular file: {artifact_name}"
+                    )
+                with os.fdopen(existing_fd, "rb") as existing_handle:
+                    existing_fd = -1
+                    existing_bytes = existing_handle.read(len(encoded) + 1)
+                if existing_bytes == encoded:
+                    needs_write = False
+            finally:
+                if existing_fd >= 0:
+                    os.close(existing_fd)
+
+        if needs_write:
+            _atomic_write_in_dir_fd(failures_fd, artifact_name, encoded)
+    finally:
+        os.close(failures_fd)
     return digest
 
 
@@ -207,21 +304,50 @@ def _extract_failure_text(report: object) -> str | None:
     return None
 
 
-def _coerce_phase_entry(raw: Mapping[str, Any] | _PhaseEntry) -> _PhaseEntry:
-    """Normalize dict or _PhaseEntry phase data into a `_PhaseEntry`."""
+def _coerce_phase_entry_checked(
+    raw: Mapping[str, Any] | _PhaseEntry,
+) -> tuple[_PhaseEntry, bool]:
+    """Normalize dict or `_PhaseEntry` phase data and return `(entry, duration_error)`."""
     if isinstance(raw, _PhaseEntry):
-        return raw
+        return raw, False
     raw_outcome = str(raw.get("outcome", "")).lower()
     raw_wasxfail = raw.get("wasxfail")
     wasxfail = str(raw_wasxfail) if raw_wasxfail is not None else None
-    duration, _ = _parse_duration(raw.get("duration"))
+    duration, dur_err = _parse_duration(raw.get("duration"))
     raw_failure = raw.get("longrepr") or raw.get("crash")
-    failure_text = str(raw_failure) if raw_failure is not None else None
-    return _PhaseEntry(
-        outcome=raw_outcome,
-        wasxfail=wasxfail,
-        duration=duration,
-        failure_text=failure_text,
+    if isinstance(raw_failure, Mapping) and "reprcrash" in raw_failure:
+        failure_text: str | None = json.dumps(dict(raw_failure), sort_keys=True)
+    else:
+        failure_text = str(raw_failure) if raw_failure is not None else None
+    return (
+        _PhaseEntry(
+            outcome=raw_outcome,
+            wasxfail=wasxfail,
+            duration=duration,
+            failure_text=failure_text,
+        ),
+        dur_err,
+    )
+
+
+def _coerce_phase_entry(raw: Mapping[str, Any] | _PhaseEntry) -> _PhaseEntry:
+    """Normalize dict or _PhaseEntry phase data into a `_PhaseEntry`."""
+    entry, _ = _coerce_phase_entry_checked(raw)
+    return entry
+
+
+def _is_strict_xpass(entry: _PhaseEntry | None) -> bool:
+    """Return True when a call phase entry represents a pytest strict/nonstrict XPASS."""
+    if entry is None:
+        return False
+    if entry.outcome in ("xpass", "xpassed"):
+        return True
+    if entry.outcome == "passed" and entry.wasxfail is not None:
+        return True
+    return (
+        entry.outcome == "failed"
+        and entry.failure_text is not None
+        and entry.failure_text.lstrip().startswith("[XPASS(strict)]")
     )
 
 
@@ -235,10 +361,11 @@ def combine_phase_results(
 
     Rules (SDD Section 5):
     - Setup or teardown failures become `"error"`.
-    - `wasxfail` with skipped outcome (setup or call) becomes `"xfail"`.
-    - `wasxfail` with passed call outcome becomes `"xpass"`.
-    - Any undeclared skipped phase without `wasxfail` becomes `"skipped"`.
-    - Call failure becomes `"failed"`.
+    - `wasxfail` with skipped outcome (setup or call) or explicit `xfail` becomes `"xfail"`.
+    - `wasxfail` with passed call outcome or `[XPASS(strict)]` becomes `"xpass"`.
+    - Undeclared setup/call skips become `"skipped"`.
+    - Call assertion failures become `"failed"` (not overridden by a skipped teardown).
+    - Skipped teardown with no failed call becomes `"skipped"`.
     - Setup/call/teardown passing becomes `"passed"`.
     - Missing `call` phase without skip/xfail/setup failure becomes `"error"`.
     """
@@ -260,19 +387,28 @@ def combine_phase_results(
     ):
         status = "error"
     elif (
-        setup is not None and setup.outcome == "skipped" and setup.wasxfail is not None
-    ) or (call is not None and call.outcome == "skipped" and call.wasxfail is not None):
+        (setup is not None and setup.outcome in ("xfail", "xfailed"))
+        or (call is not None and call.outcome in ("xfail", "xfailed"))
+        or (
+            setup is not None
+            and setup.outcome == "skipped"
+            and setup.wasxfail is not None
+        )
+        or (
+            call is not None and call.outcome == "skipped" and call.wasxfail is not None
+        )
+    ):
         status = "xfail"
-    elif call is not None and call.outcome == "passed" and call.wasxfail is not None:
+    elif _is_strict_xpass(call):
         status = "xpass"
-    elif (
-        (setup is not None and setup.outcome == "skipped")
-        or (call is not None and call.outcome == "skipped")
-        or (teardown is not None and teardown.outcome == "skipped")
+    elif (setup is not None and setup.outcome == "skipped") or (
+        call is not None and call.outcome == "skipped"
     ):
         status = "skipped"
     elif call is not None and call.outcome == "failed":
         status = "failed"
+    elif teardown is not None and teardown.outcome == "skipped":
+        status = "skipped"
     elif (
         call is not None
         and call.outcome == "passed"
@@ -309,29 +445,33 @@ def pytest_configure(config: object) -> None:
     """Validate `--vci-report` path under `/out` and initialize collector state."""
     getoption = getattr(config, "getoption", None)
     if not callable(getoption):
+        _ACTIVE_CONFIGS.append((config, None))
         return
     try:
         raw_path = getoption("--vci-report", default=None)
     except ValueError:
+        _ACTIVE_CONFIGS.append((config, None))
         return
-    if not raw_path:
+    if raw_path is None:
+        config._vci_report_state = None  # type: ignore[attr-defined]
+        _ACTIVE_CONFIGS.append((config, None))
         return
 
-    resolved_path = _validate_vci_report_path(str(raw_path))
-    state = _VciReportState(report_path=resolved_path)
+    allowed_root = _ALLOWED_REPORT_ROOT
+    resolved_path = _validate_vci_report_path(str(raw_path), allowed_root=allowed_root)
+    state = _VciReportState(report_path=resolved_path, allowed_root=allowed_root)
     config._vci_report_state = state  # type: ignore[attr-defined]
-    _ACTIVE_STATES.append(state)
+    _ACTIVE_CONFIGS.append((config, state))
 
 
 def _current_state(obj_with_config: object | None = None) -> _VciReportState | None:
-    """Resolve the active `_VciReportState` from session/config or active stack."""
+    """Resolve the active `_VciReportState` bound strictly to the current config."""
     if obj_with_config is not None:
         config = getattr(obj_with_config, "config", obj_with_config)
         state = getattr(config, "_vci_report_state", None)
-        if isinstance(state, _VciReportState):
-            return state
-    if _ACTIVE_STATES:
-        return _ACTIVE_STATES[-1]
+        return state if isinstance(state, _VciReportState) else None
+    if _ACTIVE_CONFIGS:
+        return _ACTIVE_CONFIGS[-1][1]
     return None
 
 
@@ -418,7 +558,9 @@ def pytest_sessionfinish(session: object, exitstatus: int) -> None:
         if failure_parts:
             try:
                 failure_digest = _write_failure_artifact(
-                    state.report_path.parent, "\n\n".join(failure_parts)
+                    state.report_path.parent,
+                    "\n\n".join(failure_parts),
+                    allowed_root=state.allowed_root,
                 )
             except OSError as exc:
                 state.runner_errors.append(f"failure artifact write error: {exc}")
@@ -466,17 +608,16 @@ def pytest_sessionfinish(session: object, exitstatus: int) -> None:
         }
         encoded = json.dumps(bounded_dict, indent=2, sort_keys=True).encode("utf-8")
 
-    _atomic_write_bytes(state.report_path, encoded)
+    _atomic_write_bytes(state.report_path, encoded, allowed_root=state.allowed_root)
 
 
 def pytest_unconfigure(config: object) -> None:
     """Clean up active collector reference after session teardown."""
-    state = getattr(config, "_vci_report_state", None)
-    if isinstance(state, _VciReportState):
-        for idx in range(len(_ACTIVE_STATES) - 1, -1, -1):
-            if _ACTIVE_STATES[idx] is state:
-                _ACTIVE_STATES.pop(idx)
-                break
+    for idx in range(len(_ACTIVE_CONFIGS) - 1, -1, -1):
+        if _ACTIVE_CONFIGS[idx][0] is config:
+            _ACTIVE_CONFIGS.pop(idx)
+            break
+    if hasattr(config, "_vci_report_state"):
         config._vci_report_state = None  # type: ignore[attr-defined]
 
 
@@ -498,7 +639,7 @@ def _parse_duration(raw: Any) -> tuple[float | None, bool]:
         return None, True
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, True
     if not math.isfinite(value) or value < 0:
         return None, True
@@ -608,6 +749,32 @@ def _decode_tests_list_report(
     ):
         return None, ErrorCode.PARSER_ERROR.value
 
+    raw_collectors = data.get("collectors")
+    if raw_collectors is not None:
+        if not isinstance(raw_collectors, list):
+            return None, ErrorCode.PARSER_ERROR.value
+        for collector in raw_collectors:
+            if not isinstance(collector, dict):
+                return None, ErrorCode.PARSER_ERROR.value
+            c_outcome = str(collector.get("outcome", "")).lower()
+            if c_outcome in ("failed", "error"):
+                raw_completed = False
+                if not raw_runner_error:
+                    c_nodeid = collector.get("nodeid") or "<collection>"
+                    raw_runner_error = f"collection failed in {c_nodeid}"
+                break
+
+    if "exitcode" in data and data["exitcode"] is not None:
+        raw_exitcode = data["exitcode"]
+        if isinstance(raw_exitcode, bool) or not isinstance(raw_exitcode, int):
+            return None, ErrorCode.PARSER_ERROR.value
+        if raw_exitcode in (2, 3, 4) or raw_exitcode < 0 or raw_exitcode >= 128:
+            raw_completed = False
+            if not raw_runner_error:
+                raw_runner_error = (
+                    f"pytest runner terminated abnormally (exitcode={raw_exitcode})"
+                )
+
     collected_ids: list[str] = []
     seen_ids: set[str] = set()
     test_results: list[TestResult] = []
@@ -628,22 +795,38 @@ def _decode_tests_list_report(
         if failure_digest_raw is not None and not isinstance(failure_digest_raw, str):
             return None, ErrorCode.PARSER_ERROR.value
 
-        has_phases = any(
-            isinstance(item.get(phase), Mapping)
-            for phase in ("setup", "call", "teardown")
-        )
+        has_phases = False
+        for phase in ("setup", "call", "teardown"):
+            if phase in item and item[phase] is not None:
+                if not isinstance(item[phase], Mapping):
+                    return None, ErrorCode.PARSER_ERROR.value
+                has_phases = True
+
         if has_phases:
-            phases: dict[str, Mapping[str, Any]] = {}
+            phases: dict[str, _PhaseEntry] = {}
             for phase in ("setup", "call", "teardown"):
                 phase_val = item.get(phase)
                 if phase_val is None:
                     continue
-                if not isinstance(phase_val, Mapping):
-                    return None, ErrorCode.PARSER_ERROR.value
-                phases[phase] = phase_val
+                entry, phase_dur_err = _coerce_phase_entry_checked(phase_val)
+                if phase_dur_err:
+                    parser_error = True
+                phases[phase] = entry
             tr = combine_phase_results(
                 nodeid, phases, failure_digest=failure_digest_raw
             )
+            raw_item_outcome = item.get("outcome")
+            if isinstance(raw_item_outcome, str):
+                mapped_item_outcome = _OUTCOME_ALIASES.get(
+                    raw_item_outcome.lower(), raw_item_outcome.lower()
+                )
+                if mapped_item_outcome in ("xfail", "xpass") and tr.status != "error":
+                    tr = TestResult(
+                        test_id=tr.test_id,
+                        status=cast(_ReportStatus, mapped_item_outcome),
+                        duration=tr.duration,
+                        failure_digest=tr.failure_digest,
+                    )
             if "duration" in item and item["duration"] is not None:
                 duration, dur_err = _parse_duration(item["duration"])
                 if dur_err:
@@ -667,7 +850,8 @@ def _decode_tests_list_report(
         raw_outcome = item.get("outcome")
         if not isinstance(raw_outcome, str):
             return None, ErrorCode.PARSER_ERROR.value
-        normalized_outcome = raw_outcome.lower()
+        normalized_raw = raw_outcome.lower()
+        normalized_outcome = _OUTCOME_ALIASES.get(normalized_raw, normalized_raw)
         if normalized_outcome not in _VALID_TEST_STATUSES:
             return None, ErrorCode.PARSER_ERROR.value
 
@@ -806,7 +990,13 @@ class PytestReportParser:
         self, report_bytes: bytes | None
     ) -> tuple[TestReport | None, str | None]:
         """Decode raw bytes into `(TestReport | None, decode_error_code | None)`."""
-        if not report_bytes or not report_bytes.strip():
+        if report_bytes is None:
+            return None, ErrorCode.EMPTY_COLLECTION.value
+
+        if len(report_bytes) > MAX_REPORT_BYTES:
+            return None, ErrorCode.ARTIFACT_LIMIT.value
+
+        if not report_bytes.strip():
             return None, ErrorCode.EMPTY_COLLECTION.value
 
         try:
@@ -874,6 +1064,21 @@ class PytestReportParser:
         )
         failed_count = sum(1 for tr in test_report.results if tr.status == "failed")
         has_failures = failed_count > 0 or not all_required_passed
+
+        # Interrupted or abnormally exited runner is invalid_evaluation, never a valid reject.
+        if capture.exit_code is not None and capture.exit_code not in (0, 1):
+            err_code = (
+                ErrorCode.CANCELLED.value
+                if capture.exit_code in (2, -2, 130)
+                else ErrorCode.PARSER_ERROR.value
+            )
+            return ParsedOutcome(
+                outcome="invalid_evaluation",
+                evaluation_validity="invalid",
+                error_code=err_code,
+                report=test_report,
+                evidence_digests=evidence_digests,
+            )
 
         # Tier 5: Complete execution with assertion failure -> reject (valid)
         if has_failures:

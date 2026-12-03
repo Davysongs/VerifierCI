@@ -872,6 +872,7 @@ def test_failure_artifact_truncation_and_oversized_report_bounding(
 
     out_dir = tmp_path / "out"
     out_dir.mkdir()
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_dir)
     monkeypatch.setattr(pytest_report, "MAX_FAILURE_TEXT_BYTES", 64)
 
     digest = pytest_report._write_failure_artifact(out_dir, "A" * 200)
@@ -1036,3 +1037,316 @@ def test_strict_report_malformed_and_inventory_edge_cases() -> None:
     pytest_report.pytest_internalerror("err", None)
     pytest_report.pytest_sessionfinish(object(), 0)
     pytest_report.pytest_unconfigure(object())
+
+
+def test_review_fixes_duration_phases_collectors_and_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verifierci.evaluators import pytest_report
+    from verifierci.evaluators.pytest_report import combine_phase_results
+    from verifierci.execution.outcomes import parse_capture
+    from verifierci.models.protocol import decode_record, encode_record
+
+    parser = PytestReportParser()
+    manifest = _make_manifest(expected_collection=("t1",), required_pass_ids=("t1",))
+
+    # 1. Overflow integer duration routes to invalid_evaluation/PARSER_ERROR; normal int passes
+    overflow_payload = (
+        b'{"tests": [{"nodeid": "t1", "outcome": "passed", "duration": '
+        + b"1"
+        + b"0" * 400
+        + b"}]}"
+    )
+    res_overflow = parse_capture(_make_capture(exit_code=0), manifest, overflow_payload)
+    assert res_overflow.outcome == "invalid_evaluation"
+    assert res_overflow.evaluation_validity == "invalid"
+    assert res_overflow.error_code == ErrorCode.PARSER_ERROR.value
+
+    ok_int_payload = (
+        b'{"tests": [{"nodeid": "t1", "outcome": "passed", "duration": 2}]}'
+    )
+    res_int = parse_capture(_make_capture(exit_code=0), manifest, ok_int_payload)
+    assert res_int.outcome == "accept"
+    assert res_int.report is not None and res_int.report.results[0].duration == 2.0
+
+    # 2. Skipped teardown does not override failed call; teardown error beats call fail
+    res_call_fail_skip_td = combine_phase_results(
+        "t1",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "failed"},
+            "teardown": {"outcome": "skipped"},
+        },
+    )
+    assert res_call_fail_skip_td.status == "failed"
+
+    res_pass_skip_td = combine_phase_results(
+        "t1",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "passed"},
+            "teardown": {"outcome": "skipped"},
+        },
+    )
+    assert res_pass_skip_td.status == "skipped"
+
+    # 3. Strict XPASS preserved as xpass (not plain failed)
+    res_strict_xpass = combine_phase_results(
+        "t1",
+        {
+            "setup": {"outcome": "passed"},
+            "call": {"outcome": "failed", "longrepr": "[XPASS(strict)] expected fail"},
+            "teardown": {"outcome": "passed"},
+        },
+    )
+    assert res_strict_xpass.status == "xpass"
+
+    # Real pytest strict xpass via plugin -> xpass -> invalid_evaluation under manifest
+    out_dir = tmp_path / "out_strict"
+    out_dir.mkdir()
+    strict_report = out_dir / "strict_xpass.json"
+    strict_src = tmp_path / "test_strict_xp.py"
+    strict_src.write_text(
+        "import pytest\n\n@pytest.mark.xfail(reason='strict xp', strict=True)\ndef test_xp():\n    assert True\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_dir)
+    rc = pytest.main(
+        [
+            str(strict_src),
+            "-p",
+            "verifierci.evaluators.pytest_report",
+            f"--vci-report={strict_report}",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
+    )
+    assert rc == 1
+    strict_data = json.loads(strict_report.read_text(encoding="utf-8"))
+    assert strict_data["results"][0]["status"] == "xpass"
+    xp_node = strict_data["collected_ids"][0]
+    xp_manifest = _make_manifest(
+        expected_collection=(xp_node,), required_pass_ids=(xp_node,)
+    )
+    parsed_xp = parse_capture(
+        _make_capture(exit_code=rc), xp_manifest, strict_report.read_bytes()
+    )
+    assert parsed_xp.outcome == "invalid_evaluation"
+    assert parsed_xp.error_code == ErrorCode.COLLECTION_MISMATCH.value
+
+    # Round-trip ParsedOutcome carrying TestReport with status="xpass" under schema 1.0.0
+    decoded_outcome = decode_record("ParsedOutcome", encode_record(parsed_xp))
+    assert decoded_outcome == parsed_xp
+
+    # 4. Phase-dict invalid duration (e.g. True) propagates as PARSER_ERROR
+    bad_phase_dur = {
+        "tests": [
+            {
+                "nodeid": "t1",
+                "setup": {"outcome": "passed", "duration": True},
+                "call": {"outcome": "passed"},
+                "teardown": {"outcome": "passed"},
+            }
+        ]
+    }
+    res_phase_dur = parser.parse(
+        json.dumps(bad_phase_dur).encode(), manifest, _make_capture(exit_code=0)
+    )
+    assert res_phase_dur.outcome == "invalid_evaluation"
+    assert res_phase_dur.error_code == ErrorCode.PARSER_ERROR.value
+
+    # 5. Non-mapping phase field alongside flat outcome -> PARSER_ERROR; null phases fall back cleanly
+    bad_phase_type = {
+        "tests": [{"nodeid": "t1", "setup": "corrupt", "outcome": "passed"}]
+    }
+    res_bad_phase = parser.parse(
+        json.dumps(bad_phase_type).encode(), manifest, _make_capture(exit_code=0)
+    )
+    assert res_bad_phase.outcome == "invalid_evaluation"
+    assert res_bad_phase.error_code == ErrorCode.PARSER_ERROR.value
+
+    null_phase = {
+        "tests": [{"nodeid": "t1", "setup": None, "call": None, "outcome": "passed"}]
+    }
+    res_null_phase = parser.parse(
+        json.dumps(null_phase).encode(), manifest, _make_capture(exit_code=0)
+    )
+    assert res_null_phase.outcome == "accept"
+
+    # 6. pytest-json-report item-level xpassed/xfailed preserve setup/teardown errors first
+    for item_out, expected_status in (("xfailed", "xfail"), ("xpassed", "xpass")):
+        rep = {
+            "tests": [
+                {
+                    "nodeid": "t1",
+                    "outcome": item_out,
+                    "setup": {"outcome": "passed"},
+                    "call": {
+                        "outcome": "skipped" if item_out == "xfailed" else "passed"
+                    },
+                    "teardown": {"outcome": "passed"},
+                }
+            ]
+        }
+        r_item = parser.parse(
+            json.dumps(rep).encode(), manifest, _make_capture(exit_code=0)
+        )
+        assert r_item.outcome == "invalid_evaluation"
+        assert r_item.report is not None
+        assert r_item.report.results[0].status == expected_status
+
+    teardown_err_over_xpass = {
+        "tests": [
+            {
+                "nodeid": "t1",
+                "outcome": "xpassed",
+                "setup": {"outcome": "passed"},
+                "call": {"outcome": "passed"},
+                "teardown": {"outcome": "failed"},
+            }
+        ]
+    }
+    r_td_err = parser.parse(
+        json.dumps(teardown_err_over_xpass).encode(),
+        manifest,
+        _make_capture(exit_code=1),
+    )
+    assert r_td_err.outcome == "invalid_evaluation"
+    assert r_td_err.error_code == ErrorCode.PARSER_ERROR.value
+    assert r_td_err.report is not None
+    assert r_td_err.report.results[0].status == "error"
+
+    # 7. collectors failure treated as PARSER_ERROR execution failure rather than EMPTY_COLLECTION
+    coll_fail = {
+        "collectors": [{"nodeid": "tests/test_bad.py", "outcome": "failed"}],
+        "tests": [],
+    }
+    r_coll = parser.parse(
+        json.dumps(coll_fail).encode(), manifest, _make_capture(exit_code=2)
+    )
+    assert r_coll.outcome == "invalid_evaluation"
+    assert r_coll.error_code == ErrorCode.PARSER_ERROR.value
+
+    # 8. Interrupted execution (capture exit_code=2 or exitcode=2) never returns valid reject
+    fail_report = {"tests": [{"nodeid": "t1", "outcome": "failed"}]}
+    r_interrupted = parser.parse(
+        json.dumps(fail_report).encode(), manifest, _make_capture(exit_code=2)
+    )
+    assert r_interrupted.outcome == "invalid_evaluation"
+    assert r_interrupted.evaluation_validity == "invalid"
+    assert r_interrupted.error_code == ErrorCode.CANCELLED.value
+
+    fail_exitcode_2 = {
+        "exitcode": 2,
+        "tests": [{"nodeid": "t1", "outcome": "failed"}],
+    }
+    r_interrupted_json = parser.parse(
+        json.dumps(fail_exitcode_2).encode(), manifest, _make_capture(exit_code=1)
+    )
+    assert r_interrupted_json.outcome == "invalid_evaluation"
+    assert r_interrupted_json.error_code == ErrorCode.PARSER_ERROR.value
+
+    # 9. MAX_REPORT_BYTES enforced before json.loads
+    oversized = b" " * (pytest_report.MAX_REPORT_BYTES + 1)
+    dec_rep, dec_err = parser.decode_report(oversized)
+    assert dec_rep is None
+    assert dec_err == ErrorCode.ARTIFACT_LIMIT.value
+
+
+def test_review_fixes_path_ancestors_confinement_artifacts_and_nested_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from verifierci.evaluators import pytest_report
+
+    out_root = tmp_path / "out"
+    out_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # 1. Existing non-directory ancestor (regular file) rejected upfront
+    file_anc = out_root / "regular_file"
+    file_anc.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(pytest.UsageError, match="not a directory"):
+        pytest_report._validate_vci_report_path(
+            str(file_anc / "sub" / "report.json"), allowed_root=out_root
+        )
+    # Missing ancestor directories remain allowed
+    missing_nested = pytest_report._validate_vci_report_path(
+        str(out_root / "new_a" / "new_b" / "report.json"), allowed_root=out_root
+    )
+    assert missing_nested == (out_root / "new_a" / "new_b" / "report.json").resolve()
+
+    # 2. Explicit empty --vci-report="" calls validation and raises UsageError (not silent pass)
+    class _MockConfig:
+        def __init__(self, opt_val: object) -> None:
+            self._opt_val = opt_val
+
+        def getoption(self, _name: str, default: object = None) -> object:
+            return self._opt_val
+
+    empty_cfg = _MockConfig("")
+    with pytest.raises(pytest.UsageError, match="cannot be empty"):
+        pytest_report.pytest_configure(empty_cfg)
+
+    # 3. Nested pytest session without --vci-report stays isolated from outer session
+    outer_cfg = _MockConfig(str(out_root / "outer.json"))
+    inner_cfg = _MockConfig(None)
+    monkeypatch.setattr(pytest_report, "_ALLOWED_REPORT_ROOT", out_root)
+    pytest_report.pytest_configure(outer_cfg)
+    try:
+        outer_state = pytest_report._current_state(outer_cfg)
+        assert outer_state is not None
+        pytest_report.pytest_configure(inner_cfg)
+        try:
+
+            class _FakeSession:
+                def __init__(self, config: object) -> None:
+                    self.config = config
+                    self.items: list[object] = []
+
+            assert pytest_report._current_state(_FakeSession(inner_cfg)) is None
+            assert pytest_report._current_state() is None
+            assert pytest_report._current_state(outer_cfg) is outer_state
+        finally:
+            pytest_report.pytest_unconfigure(inner_cfg)
+        # Outer state restored after inner session finishes
+        assert pytest_report._current_state() is outer_state
+    finally:
+        pytest_report.pytest_unconfigure(outer_cfg)
+    assert pytest_report._current_state() is None
+
+    # 4. TOCTOU dir_fd confinement catches post-validation symlink swap in subdir
+    sub_dir = out_root / "swap_sub"
+    sub_dir.mkdir()
+    validated = pytest_report._validate_vci_report_path(
+        str(sub_dir / "report.json"), allowed_root=out_root
+    )
+    sub_dir.rmdir()
+    sub_dir.symlink_to(outside)
+    with pytest.raises(OSError):
+        pytest_report._atomic_write_bytes(validated, b"{}", allowed_root=out_root)
+
+    # 5. Failure artifact reuse only when regular file with matching bytes; stale replaced; dir rejected
+    text = "expected failure body"
+    expected_bytes = text.encode("utf-8")
+    digest = hashlib.sha256(expected_bytes).hexdigest()
+    failures_dir = out_root / "failures"
+    failures_dir.mkdir(exist_ok=True)
+    art_path = failures_dir / f"{digest}.txt"
+
+    # Stale content at digest path gets atomically replaced
+    art_path.write_bytes(b"corrupted stale bytes")
+    returned_digest = pytest_report._write_failure_artifact(
+        out_root, text, allowed_root=out_root
+    )
+    assert returned_digest == digest
+    assert art_path.read_bytes() == expected_bytes
+
+    # Non-regular directory at digest path raises OSError instead of returning unverified digest
+    art_path.unlink()
+    art_path.mkdir()
+    with pytest.raises(OSError, match="not a regular file"):
+        pytest_report._write_failure_artifact(out_root, text, allowed_root=out_root)
