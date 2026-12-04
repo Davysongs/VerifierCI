@@ -646,3 +646,213 @@ def test_plan_audit_gate_policy_hash_independent_of_sandbox_policy() -> None:
     assert manifest1.policy_hash != manifest2.policy_hash
     # resource_policy records sandbox policy hash
     assert manifest1.resource_policy == policy.policy_hash
+
+
+def test_planner_option_pin_panel_and_ceiling_validation(tmp_path: Path) -> None:
+    from verifierci.errors import ProtectionError
+
+    pin = _make_pin(case_ids=("c1", "c2"))
+
+    # bool rejected as int in job_id and build_manifest
+    with pytest.raises(ValidationError, match="must be an integer"):
+        job_id("r", "t", "c", "v", True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="must be an integer"):
+        build_manifest(task_pins=(pin,), repetitions=True)  # type: ignore[arg-type]
+
+    # max_jobs=0 must NOT be skipped as falsy; negative raises VALIDATION_ERROR
+    with pytest.raises(ValidationError) as exc_zero:
+        build_manifest(task_pins=(pin,), repetitions=1, max_jobs=0)
+    assert exc_zero.value.code == ErrorCode.RESOURCE_EXHAUSTED.value
+
+    with pytest.raises(ValidationError) as exc_neg:
+        build_manifest(task_pins=(pin,), repetitions=1, max_jobs=-1)
+    assert exc_neg.value.code == ErrorCode.VALIDATION_ERROR.value
+
+    opt_zero_max = _make_options(max_jobs=0)
+    with pytest.raises(ValidationError) as exc_opt_zero:
+        plan_audit(options=opt_zero_max, task_pins=(pin,))
+    assert exc_opt_zero.value.code == ErrorCode.RESOURCE_EXHAUSTED.value
+
+    pol_zero_max = _make_policy(max_jobs=0)
+    with pytest.raises(ValidationError) as exc_pol_zero:
+        plan_audit(task_pins=(pin,), policy=pol_zero_max, repetitions=1)
+    assert exc_pol_zero.value.code == ErrorCode.RESOURCE_EXHAUSTED.value
+
+    # wall_seconds <= 0 in policy must enforce <= 0 rejection
+    with pytest.raises(ValidationError, match="timeout_seconds must be > 0"):
+        plan_audit(task_pins=(pin,), policy=_make_policy(wall_seconds=0), repetitions=1)
+
+    # AuditOptions mutual exclusion & bounds
+    with pytest.raises(ValidationError, match="task_files and benchmark_file"):
+        plan_audit(
+            options=_make_options(task_files=("a.yaml",), benchmark_file="bench.yaml"),
+            task_pins=(pin,),
+        )
+    with pytest.raises(ValidationError, match="Unsupported audit backend"):
+        plan_audit(
+            options=_make_options(backend="k8s"),  # type: ignore[arg-type]
+            task_pins=(pin,),
+        )
+    with pytest.raises(ValidationError, match="concurrency must be > 0"):
+        plan_audit(options=_make_options(concurrency=0), task_pins=(pin,))
+    with pytest.raises(ValidationError, match="resume_run_id cannot equal"):
+        plan_audit(
+            options=_make_options(resume_run_id="r1", parent_run_id="r1"),
+            task_pins=(pin,),
+        )
+    with pytest.raises(ValidationError, match="parent_run_id cannot equal run_id"):
+        plan_audit(run_id="r-self", parent_run_id="r-self", task_pins=(pin,))
+
+    # TaskPin validation: empty identity fields, whitespace case_id, empty resolved cases
+    bad_pin_missing_ver = TaskPin(
+        task_key="t1",
+        task_version="1.0",
+        contract_hash="c" * 64,
+        repository_snapshot_digest="s" * 64,
+        environment_id="env1",
+        environment_image_digest=None,
+        verifier_baseline_version="",
+        verifier_candidate_version="cand",
+        baseline_manifest_hash="b" * 64,
+        candidate_manifest_hash="c" * 64,
+        case_ids=("c1",),
+    )
+    with pytest.raises(ValidationError, match="verifier_baseline_version"):
+        build_manifest(task_pins=(bad_pin_missing_ver,))
+
+    with pytest.raises(ValidationError, match="empty case_id"):
+        build_manifest(task_pins=(_make_pin(case_ids=("c1", "  ")),))
+
+    with pytest.raises(ValidationError, match="no resolved cases"):
+        build_manifest(task_pins=(_make_pin(case_ids=()),), panel=None)
+
+    # PatchPanel protection & membership validation
+    def _make_panel(
+        split: str = "development",
+        retired_at: datetime | None = None,
+    ) -> PatchPanel:
+        return PatchPanel(
+            panel_key="panel@1.0",
+            panel_id="panel",
+            version="1.0",
+            split=split,  # type: ignore[arg-type]
+            membership_digest="m" * 64,
+            sampling_policy="synthetic",
+            exposed_at=None,
+            development_used_at=None,
+            sealed_at=None,
+            retired_at=retired_at,
+            parent_panel_key=None,
+        )
+
+    with pytest.raises(ProtectionError, match="reserved 'train' split"):
+        build_manifest(task_pins=(pin,), panel=_make_panel(split="train"))
+
+    with pytest.raises(ProtectionError, match="retired"):
+        build_manifest(
+            task_pins=(pin,), panel=_make_panel(retired_at=datetime.now(UTC))
+        )
+
+    with pytest.raises(ProtectionError, match="analysis_plan_hash"):
+        build_manifest(
+            task_pins=(pin,),
+            options=_make_options(diagnostic=False, analysis_plan_file=None),
+            panel=_make_panel(split="assessment"),
+        )
+
+    # Diagnostic or explicit analysis_plan_file allows assessment panel
+    plan_file = tmp_path / "plan.yaml"
+    plan_file.write_text("seed: 1\n", encoding="utf-8")
+    manifest_assess, _ = plan_audit(
+        task_pins=(pin,),
+        options=_make_options(diagnostic=False, analysis_plan_file=str(plan_file)),
+        panel=_make_panel(split="assessment"),
+    )
+    assert manifest_assess.analysis_plan_hash is not None
+
+    # Panel membership validation and fallback variants (.cases / .case_ids)
+    @dataclass(frozen=True, slots=True)
+    class _PanelWithMembers(PatchPanel):
+        memberships: tuple[PatchPanelMembership, ...] = ()
+
+    bad_member_panel = _PanelWithMembers(
+        panel_key="panel@1.0",
+        panel_id="panel",
+        version="1.0",
+        split="development",
+        membership_digest="m" * 64,
+        sampling_policy="synthetic",
+        exposed_at=None,
+        development_used_at=None,
+        sealed_at=None,
+        retired_at=None,
+        parent_panel_key=None,
+        memberships=(PatchPanelMembership("other-panel@1.0", "c1", "adj-1", 1, {}),),
+    )
+    with pytest.raises(ValidationError, match="does not match panel"):
+        build_manifest(task_pins=(pin,), panel=bad_member_panel)
+
+    dup_member_panel = _PanelWithMembers(
+        panel_key="panel@1.0",
+        panel_id="panel",
+        version="1.0",
+        split="development",
+        membership_digest="m" * 64,
+        sampling_policy="synthetic",
+        exposed_at=None,
+        development_used_at=None,
+        sealed_at=None,
+        retired_at=None,
+        parent_panel_key=None,
+        memberships=(
+            PatchPanelMembership("panel@1.0", "c1", "adj-1", 1, {}),
+            PatchPanelMembership("panel@1.0", "c1", "adj-2", 2, {}),
+        ),
+    )
+    with pytest.raises(ValidationError, match="Duplicate panel membership"):
+        build_manifest(task_pins=(pin,), panel=dup_member_panel)
+
+    panel_cases_obj = type(
+        "PanelCases",
+        (),
+        {
+            "panel_key": "pc@1",
+            "membership_digest": "m" * 64,
+            "cases": (type("C", (), {"case_id": "cx-1"})(),),
+        },
+    )()
+    m_cases, j_cases = plan_audit(
+        task_pins=(_make_pin(case_ids=()),),
+        panel=panel_cases_obj,  # type: ignore[arg-type]
+        repetitions=1,
+    )
+    assert [j.case_id for j in j_cases] == ["cx-1", "cx-1"]
+    assert m_cases.task_pins[0].case_ids == ("cx-1",)
+
+    # expand validation guards
+    with pytest.raises(ValidationError, match="requires at least one TaskPin"):
+        expand(dataclasses.replace(m_cases, task_pins=()))
+    with pytest.raises(ValidationError, match="max_repetitions must be >= 1"):
+        expand(dataclasses.replace(m_cases, max_repetitions=0))
+    no_ver_pin = TaskPin(
+        task_key="t",
+        task_version="1",
+        contract_hash="c" * 64,
+        repository_snapshot_digest="s" * 64,
+        environment_id="e",
+        environment_image_digest=None,
+        verifier_baseline_version="",
+        verifier_candidate_version="",
+        baseline_manifest_hash="b" * 64,
+        candidate_manifest_hash="c" * 64,
+        case_ids=("c1",),
+    )
+    with pytest.raises(ValidationError, match="no verifiers"):
+        expand(dataclasses.replace(m_cases, task_pins=(no_ver_pin,)))
+
+    # benchmark_file sets benchmark_version when task_files empty
+    m_bench, _ = plan_audit(
+        options=_make_options(task_files=(), benchmark_file="bench-v2.json"),
+        task_pins=(pin,),
+    )
+    assert m_bench.benchmark_version == "bench-v2.json"
